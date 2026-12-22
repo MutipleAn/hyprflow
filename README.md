@@ -1,73 +1,75 @@
-# hyprflow — Milestone 2 交付说明与快速上手
+# hyprflow — Milestone 3（v0.1 MVP 完整交付）
 
-已包含 `hyprflow-m1-fixes.patch` 全部修复，并新增 **Milestone 2（Hyprland IPC + Kitty 远程控制 + 单隧道跨机接管）** 完整实现。
+包含完整的 **Go 单二进制后端（M1 + M2）** 与 **Quickshell QML DAG 雷达主控界面（M3）**。
 
-## 1. 编译与测试（Arch Linux）
+## 1. 环境准备与安装（Arch Linux）
 
 ```bash
-unzip hyprflow-m2.zip
+# 确保已安装 go, kitty, quickshell
+sudo pacman -S go kitty
+# 若未装 quickshell：paru -S quickshell 或 yay -S quickshell
+
+unzip hyprflow-m3.zip
 cd hyprflow
 go mod tidy
-make test          # 运行 M1 (DAG回环熔断/围栏令牌/跨WF互斥锁/RingBuffer) + M2 (Hyprland IPC/防重复弹出/热改名/Win+Tab) 全部单元测试
-make build         # 编译静态 flow-shim (amd64/arm64) 并内嵌编译 bin/flow
-make install       # 安装到 ~/.local/bin/flow
+make test          # 运行 M1 + M2 + M3 (含 org.quickshell 窗口识别) 全部 Go 单元测试
+make install-all   # 编译安装 ~/.local/bin/flow + ~/.local/bin/flow-shim + ~/.config/quickshell/hyprflow/
 ```
 
-## 2. Hyprland 配置接入
+## 2. Hyprland 与适配器配置
 
-将 `examples/hyprland.conf` 复制到 `~/.config/hypr/hyprflow.conf`，并在 `hyprland.conf` 中引入：
-
-```ini
-source = ~/.config/hypr/hyprflow.conf
-```
-
-## 3. Milestone 2 核心功能验收清单
-
-### ① 启动守护进程 + 桌面联动器
 ```bash
-# 终端 1：启动核心编排守护进程
+mkdir -p ~/.config/flow ~/.config/hypr
+cp examples/adapters.toml ~/.config/flow/adapters.toml
+cp examples/hyprland.conf ~/.config/hypr/hyprflow.conf
+# 在 ~/.config/hypr/hyprland.conf 中加入:
+# source = ~/.config/hypr/hyprflow.conf
+```
+
+## 3. 启动与日常使用
+
+### ① 启动核心守护进程
+```bash
 flow daemon
-
-# 终端 2：启动本地 Hyprland + Kitty 桌面联动器（监听状态变更自动改边框色、改名热更新 Kitty 标题、Gate 桌面通知）
-flow desktop --notify=true
 ```
 
-### ② 按需弹出 Kitty 与防重复聚焦
+### ② 两种统一方式打开主控雷达（完全遵守 Hyprland 平铺与拖拽规则）
+- **快捷键**：直接按 **`Win + Tab`**（`flow ui --toggle`），未运行则自动拉起 Quickshell 主控窗口，已运行则在当前 Workspace 与 `special:flow` 抽屉之间秒切。
+- **CLI 启动**：
+  ```bash
+  flow ui                                       # 打开本机主控雷达
+  flow ui --wf <wf_id>                          # 直接定位到指定 Workflow
+  flow ui --ssh workstation-a                   # 接管已建立隧道的远程宿主 workstation-a
+  ```
+
+### ③ 主控雷达纯键盘流（Vim 肌肉记忆）
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `j` / `k` / `h` / `l` 或方向键 | 在 DAG 节点间移动选中焦点 |
+| `Enter` / 双击节点卡片 | 按需弹出/聚焦该节点的原生 Kitty 终端（零 `tmux`）；若为待审批 Gate 则直接放行 |
+| `c` 或点击顶栏 `★ Master (c)` | 按需呼出/聚焦金色边框的 **Master Agent (MCP)** Kitty 终端 |
+| `a` / `x` | 对当前选中的 `GATE` 节点快速 Approve 或弹窗填写反馈 Reject |
+| `d` | 立即派发（Run）当前选中的 `PENDING` / `FAILED` Worker 节点 |
+| `r` / `F2` / `Shift + R` | 就地改名当前 Task（`r`/`F2`）或当前 Workflow（`Shift+R`），实时热更新 Kitty 窗口标题 |
+| `Ctrl + K` | 模糊搜索切换 Workflow，或直接输入新名称创建空白 Workflow |
+| `Ctrl + H` | 切换宿主（`LOCAL` 与所有活跃 SSH 接管隧道，显示实时 RTT） |
+| `g` | 一键跳转聚焦等待人工审批的 Gate |
+
+### ④ 跨设备单隧道 SSH 接管（在设备 B 操作设备 A 全部 Workflow）
 ```bash
-WF_ID=$(flow wf load examples/templates/code-test.yaml | jq -r .id)
-FIRST_TK=$(flow wf state "$WF_ID" | jq -r '.tasks[0].id')
+# 终端 1：建立一条 SSH Unix Socket 隧道（带自动重连与 RTT 探测）
+flow connect workstation-a
 
-# 呼出 Master Agent（金色边框，自动挂载 flow mcp --role master）
-flow open --master "$WF_ID" --adapter shell
-
-# 再次执行同一命令：不会重复开新窗口，直接通过 Hyprland focuswindow 跳过去聚焦（哪怕你已把它拖到别的 Workspace）
-flow open --master "$WF_ID"
-
-# 关闭 Kitty 窗口（Super+Q）：仅 Detach，后台 Raw PTY 会话继续保活
+# 终端 2：直接拉起连向 workstation-a 的主控雷达（或在已开主控里按 Ctrl+H 切换）
+flow ui --ssh workstation-a
 ```
 
-### ③ 动态改名热更新 Kitty 窗口标题（零中断）
-```bash
-# 在 Master 或 Worker 的 Kitty 打开状态下直接改名，观察 Kitty Wayland 标题实时变化
-flow rename "$WF_ID" "auth-refactor-v2"
+### ⑤ 可选：在你现有的 Quickshell 顶栏里挂载状态小胶囊
+在你的顶栏 QML 中导入 `~/.config/quickshell/hyprflow/StatusPill.qml`：
+```qml
+StatusPill {
+    flowBin: "flow"
+}
 ```
-
-### ④ 视图管理、Gate 一键跳转与 `Win + Tab` 切换
-```bash
-flow views list          # 查看当前所有已打开的 Kitty 视图与 Hyprland 窗口地址
-flow jump-gate           # Super+Shift+A：一键聚焦等待人工审批的节点
-flow views close         # Super+Shift+X：一键 Detach 关闭所有弹出的 Agent Kitty
-flow toggle-ui           # Win+Tab：在当前 Workspace 与 special:flow 间切换主控窗口
-```
-
-### ⑤ 单隧道跨机 SSH 接管（同时带本地 Hyprland 桌面联动）
-```bash
-# 在设备 B 上一键接管设备 A（自动测 RTT 延迟、断线重连，并在设备 B 本地直接联动 Hyprland/Kitty）
-flow connect workstation-a --desktop
-
-# 另开终端查看连接状态与 RTT：
-flow connect --list
-export FLOW_SOCK=~/.cache/flow/workstation-a.sock
-flow wf list
-flow open --master <workstation-a 上的 wf_id>
-```
+平时只显示 `3⚡`，遇到审批或报错自动变琥珀色 `1 GATE` / 红色 `1 ERR`，点击即切换主控雷达。

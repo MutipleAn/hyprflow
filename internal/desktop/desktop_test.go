@@ -344,3 +344,103 @@ func TestToggleOrchestratorWinTab(t *testing.T) {
 		t.Fatalf("expected movetoworkspacesilent to special:flow, got:\n%s", dispatches)
 	}
 }
+
+func TestToggleQuickshellFloatingWindow(t *testing.T) {
+	dir := t.TempDir()
+	hyprSrv := startFakeHyprland(t, dir)
+	hyprSrv.addClient(HyprClient{
+		Address:      "0xfeed01",
+		Class:        "org.quickshell",
+		InitialClass: "org.quickshell",
+		Title:        "hyprflow — auth-refactor",
+		InitialTitle: "hyprflow",
+		Workspace:    WorkspaceRef{ID: -99, Name: "special:flow"},
+	})
+
+	mgr := NewManager(ManagerConfig{
+		Hyprland:         NewHyprland(hyprSrv.cmdSock, hyprSrv.eventSock),
+		RuntimeDir:       dir,
+		SpecialWorkspace: "flow",
+	})
+
+	state, err := mgr.ToggleOrchestrator()
+	if err != nil || state != "shown" {
+		t.Fatalf("expected shown for org.quickshell hyprflow window, got state=%q err=%v", state, err)
+	}
+}
+
+func TestOpenOrFocusPendingAutoDispatchAndGateReject(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	adCfg := adapter.DefaultConfig()
+	adCfg.Adapters["test_sleep"] = adapter.Profile{
+		Mode:       "interactive",
+		CmdFresh:   []string{"sleep", "30"},
+		CmdOneshot: []string{"sleep", "30"},
+	}
+
+	ctrlSock := filepath.Join(dir, "control.sock")
+	cbSock := filepath.Join(dir, "callback.sock")
+	broker := ptybroker.NewBroker()
+	tm := transport.NewManager(transport.NewLocalTransport(broker), transport.NewSSHTransport(filepath.Join(dir, "ssh")))
+	eng := engine.New(engine.Config{
+		Store:        st,
+		Transport:    tm,
+		Adapters:     adCfg,
+		ControlSock:  ctrlSock,
+		CallbackSock: cbSock,
+		StateDir:     dir,
+	})
+	srv := ipc.NewServer(eng, ctrlSock, cbSock)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	wf, _ := eng.CreateWorkflow("auto-dispatch-test", dir)
+	worker, _ := eng.UpsertTask(store.Task{
+		WfID:        wf.ID,
+		DisplayName: "Pending Worker",
+		Kind:        "worker",
+		Adapter:     "test_sleep",
+		Host:        "local",
+	})
+	gate, _ := eng.UpsertTask(store.Task{
+		WfID:        wf.ID,
+		DisplayName: "Approval Gate",
+		Kind:        "gate",
+		Host:        "local",
+	})
+	defer func() { _ = eng.ControlTask(worker.ID, "cancel") }()
+
+	hyprSrv := startFakeHyprland(t, dir)
+	fk := &fakeKitty{hypr: hyprSrv}
+	mgr := NewManager(ManagerConfig{
+		Hyprland:    NewHyprland(hyprSrv.cmdSock, hyprSrv.eventSock),
+		Kitty:       fk,
+		ControlSock: ctrlSock,
+		RuntimeDir:  filepath.Join(dir, "runtime"),
+	})
+
+	// Opening a gate node must return a clear error and NOT spawn Kitty
+	if _, err := mgr.OpenOrFocusTask(gate.ID); err == nil {
+		t.Fatal("expected error opening gate node")
+	}
+	if len(fk.spawned) != 0 {
+		t.Fatalf("expected 0 spawns for gate node, got %d", len(fk.spawned))
+	}
+
+	// Opening a pending worker must auto-dispatch it first and then spawn Kitty
+	rec, err := mgr.OpenOrFocusTask(worker.ID)
+	if err != nil {
+		t.Fatalf("expected pending worker auto-dispatch + open to succeed, got: %v", err)
+	}
+	if rec.Status != "running" || len(fk.spawned) != 1 {
+		t.Fatalf("unexpected auto-dispatched record: %+v (spawns=%d)", rec, len(fk.spawned))
+	}
+}

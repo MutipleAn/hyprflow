@@ -77,6 +77,7 @@ func (k *ExecKitty) Spawn(spec KittySpawnSpec) (int, error) {
 	cmd.Env = append(os.Environ(),
 		"FLOW_SOCK="+spec.ControlSock,
 		"FLOW_WINDOW_TASK_ID="+spec.TaskID,
+		"FLOW_ATTACH_HOLD=1",
 	)
 	if err := cmd.Start(); err != nil {
 		return 0, fmt.Errorf("spawn kitty (%s): %w", bin, err)

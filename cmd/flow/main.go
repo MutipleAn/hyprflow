@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/term"
@@ -43,6 +45,8 @@ func main() {
 		cmdViews(os.Args[2:])
 	case "jump-gate":
 		cmdJumpGate(os.Args[2:])
+	case "ui":
+		cmdUI(os.Args[2:])
 	case "toggle-ui":
 		cmdToggleUI(os.Args[2:])
 	case "wf":
@@ -73,7 +77,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Print(`hyprflow (flow) — Hyprland + Kitty Multi-Agent Taskflow Orchestrator (Milestone 2)
+	fmt.Print(`hyprflow (flow) — Hyprland + Kitty Multi-Agent Taskflow Orchestrator (Milestone 3 / v0.1)
 
 Core Daemon & Orchestration (M1):
   flow daemon    [--sock <path>] [--state-dir <dir>] [--adapters <file>]
@@ -90,6 +94,7 @@ Hyprland + Kitty Desktop & Cross-Machine Takeover (M2):
   flow open      [--sock <path>] [--master <wf_id> [--adapter <name>] | <task_id>]
   flow views     [--sock <path>] [list | close [--wf <wf_id> | <task_id>]]
   flow jump-gate [--sock <path>]
+  flow ui        [--sock <path>] [--ssh <host>] [--wf <wf_id>] [--qml-dir <dir>] [--toggle]
   flow toggle-ui [--class flow-orchestrator] [--special flow]
   flow connect   <ssh-host | --list> [--remote-sock <path>] [--local-sock <path>] [--reconnect] [--desktop]
   flow bridge    --stdio [--sock <path>] [--wf <wf_id>] [--desktop]
@@ -254,6 +259,128 @@ func cmdJumpGate(args []string) {
 		fatal(err)
 	}
 	fmt.Println(msg)
+}
+
+func resolveQMLDir(override string) (string, error) {
+	candidates := []string{}
+	if override != "" {
+		candidates = append(candidates, override)
+	}
+	if envDir := os.Getenv("FLOW_UI_DIR"); envDir != "" {
+		candidates = append(candidates, envDir)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidates = append(candidates, filepath.Join(home, ".config", "quickshell", "hyprflow"))
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(cwd, "ui", "quickshell"))
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "..", "ui", "quickshell"),
+			filepath.Join(exeDir, "ui", "quickshell"),
+		)
+	}
+	for _, dir := range candidates {
+		if st, err := os.Stat(filepath.Join(dir, "shell.qml")); err == nil && !st.IsDir() {
+			abs, aerr := filepath.Abs(dir)
+			if aerr == nil {
+				return abs, nil
+			}
+			return dir, nil
+		}
+	}
+	return "", fmt.Errorf("quickshell UI not found (run `make install-ui` or pass --qml-dir <path>)")
+}
+
+// cmdUI unifies CLI launch (`flow ui --ssh workstation-a`) and Win+Tab toggle (`flow ui --toggle`).
+func cmdUI(args []string) {
+	fs := flag.NewFlagSet("ui", flag.ExitOnError)
+	sockPath := fs.String("sock", ipc.DefaultControlSock(), "flowd control socket")
+	sshHost := fs.String("ssh", "", "connect to a remote host's forwarded tunnel (~/.cache/flow/<host>.sock)")
+	wfID := fs.String("wf", "", "initial or target workflow id")
+	qmlDirFlag := fs.String("qml-dir", "", "directory containing hyprflow shell.qml")
+	toggle := fs.Bool("toggle", false, "toggle visibility (Win+Tab): show/hide if running, or launch if not")
+	specialWS := fs.String("special", "flow", "special workspace name for Win+Tab")
+	_ = fs.Parse(args)
+
+	targetSock := *sockPath
+	hostLabel := "LOCAL"
+	if *sshHost != "" {
+		targetSock = desktop.DefaultTunnelSock(*sshHost)
+		hostLabel = "SSH: " + *sshHost
+		if _, err := os.Stat(targetSock); err != nil {
+			fatal(fmt.Errorf("SSH tunnel socket %s not found; start it first with `flow connect %s`", targetSock, *sshHost))
+		}
+	}
+
+	qmlDir, err := resolveQMLDir(*qmlDirFlag)
+	if err != nil {
+		fatal(err)
+	}
+
+	// If toggling and radar window already exists in Hyprland, switch workspace / stash immediately.
+	if *toggle {
+		if hypr, herr := desktop.DiscoverHyprland(); herr == nil {
+			mgr := desktop.NewManager(desktop.ManagerConfig{
+				Hyprland:         hypr,
+				ControlSock:      targetSock,
+				SpecialWorkspace: *specialWS,
+			})
+			state, terr := mgr.ToggleOrchestrator()
+			if terr == nil && state != "not_running" {
+				fmt.Println(state)
+				return
+			}
+		}
+	} else {
+		// If already running, steer the existing Quickshell instance via `qs ipc` and focus it.
+		if hypr, herr := desktop.DiscoverHyprland(); herr == nil {
+			mgr := desktop.NewManager(desktop.ManagerConfig{
+				Hyprland:         hypr,
+				ControlSock:      targetSock,
+				SpecialWorkspace: *specialWS,
+			})
+			if mgr.FocusOrchestrator() == nil {
+				if qsBin, qerr := exec.LookPath("qs"); qerr == nil {
+					if *sshHost != "" {
+						_ = exec.Command(qsBin, "ipc", "-p", qmlDir, "call", "flow", "connectSock", targetSock, hostLabel).Run()
+					}
+					if *wfID != "" {
+						_ = exec.Command(qsBin, "ipc", "-p", qmlDir, "call", "flow", "openWorkflow", *wfID).Run()
+					}
+				}
+				return
+			}
+		}
+	}
+
+	qsBin, err := exec.LookPath("quickshell")
+	if err != nil {
+		qsBin, err = exec.LookPath("qs")
+		if err != nil {
+			fatal(fmt.Errorf("quickshell (or qs) not found in PATH; install quickshell first"))
+		}
+	}
+
+	flowBin, _ := os.Executable()
+	if flowBin == "" {
+		flowBin = "flow"
+	}
+
+	cmd := exec.Command(qsBin, "-p", qmlDir)
+	cmd.Env = append(os.Environ(),
+		"FLOW_SOCK="+targetSock,
+		"FLOW_HOST_LABEL="+hostLabel,
+		"FLOW_INIT_WF="+*wfID,
+		"FLOW_BIN="+flowBin,
+	)
+	cmd.Stdin = nil
+	if err := cmd.Start(); err != nil {
+		fatal(fmt.Errorf("launch quickshell UI: %w", err))
+	}
+	fmt.Fprintf(os.Stderr, "[flow ui] launched Quickshell radar (pid=%d, host=%s, sock=%s)\n", cmd.Process.Pid, hostLabel, targetSock)
 }
 
 func cmdToggleUI(args []string) {
@@ -603,6 +730,8 @@ func cmdAttach(args []string) {
 	}()
 
 	doneCh := make(chan error, 2)
+	holdOnExit := os.Getenv("FLOW_ATTACH_HOLD") == "1" && term.IsTerminal(stdinFd)
+	var holding atomic.Bool
 
 	// Remote/Local PTY -> Kitty stdout (zero parsing)
 	go func() {
@@ -617,11 +746,21 @@ func cmdAttach(args []string) {
 				_, _ = os.Stdout.Write(f.Payload)
 			case protocol.FrameError:
 				_, _ = fmt.Fprintf(os.Stderr, "\r\n[flow attach error] %s\r\n", string(f.Payload))
+				if holdOnExit {
+					holding.Store(true)
+					_, _ = fmt.Fprintf(os.Stderr, "[flow] Press Enter, q, or Ctrl+\\ to close...\r\n")
+					return
+				}
 				doneCh <- io.EOF
 				return
 			case protocol.FrameExit:
 				code := protocol.DecodeExit(f.Payload)
 				_, _ = fmt.Fprintf(os.Stderr, "\r\n[flow] process exited (code=%d)\r\n", code)
+				if holdOnExit {
+					holding.Store(true)
+					_, _ = fmt.Fprintf(os.Stderr, "[flow] Press Enter, q, or Ctrl+\\ to close...\r\n")
+					return
+				}
 				doneCh <- io.EOF
 				return
 			}
@@ -634,11 +773,23 @@ func cmdAttach(args []string) {
 		for {
 			n, err := os.Stdin.Read(buf)
 			if n > 0 {
+				if holding.Load() {
+					for _, b := range buf[:n] {
+						if b == '\r' || b == '\n' || b == 'q' || b == 'Q' || b == 0x03 || b == 0x04 || b == 0x1c {
+							doneCh <- io.EOF
+							return
+						}
+					}
+					continue
+				}
 				if n == 1 && buf[0] == 0x1c {
 					doneCh <- io.EOF
 					return
 				}
 				if werr := protocol.WriteFrame(conn, protocol.FrameStdin, buf[:n]); werr != nil {
+					if holding.Load() {
+						continue
+					}
 					doneCh <- werr
 					return
 				}

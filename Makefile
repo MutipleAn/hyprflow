@@ -1,7 +1,8 @@
-.PHONY: build build-shim test install clean tidy
+.PHONY: build build-shim build-fast test install install-ui install-all clean tidy
 
 BIN_DIR := bin
 SHIM_DIR := internal/transport/shims
+QS_DIR := $(HOME)/.config/quickshell/hyprflow
 
 tidy:
 	go mod tidy
@@ -27,6 +28,12 @@ test:
 install: build
 	install -Dm755 $(BIN_DIR)/flow $(HOME)/.local/bin/flow
 	install -Dm755 $(BIN_DIR)/flow-shim $(HOME)/.local/bin/flow-shim
+
+install-ui:
+	@mkdir -p $(QS_DIR)
+	cp -f ui/quickshell/*.qml ui/quickshell/*.js $(QS_DIR)/
+
+install-all: install install-ui
 
 clean:
 	rm -rf $(BIN_DIR) $(SHIM_DIR)/flow-shim-*

@@ -94,4 +94,6 @@
 
 - **Milestone 1（已交付）**：纯 Go 后端 `flow` + 零依赖 `flow-shim`（SQLite WAL、5 原语 DAG 引擎、Raw PTY 透传、SSH 自动部署与单隧道接管、声明式 Adapter、3 级上报、Master/Worker MCP Server、全套 CLI 与单元测试）。
 - **Milestone 2（已交付）**：Hyprland 原生 `.socket.sock`/`.socket2.sock` 联动（按需弹出/防重复聚焦/Catppuccin 状态边框着色/Gate 跳转/`Win+Tab` 切换）+ Kitty `--listen-on` 改名热更新标题 + `flow connect --desktop` 单隧道跨机接管（含 RTT 测速与自动重连）+ `flow bridge --stdio --desktop` 预留 M3 Quickshell 桥接。
-- **Milestone 3**：Quickshell QML `FloatingWindow` DAG 雷达主控 + `Win + Tab` 呼出收起 + `Ctrl+K` 切换器。
+- **Milestone 3（已交付，v0.1 MVP 完结）**：Quickshell QML `FloatingWindow` (`xdg-toplevel`) 极简 DAG 雷达主控（内嵌顶栏、自动分层 DAG 与 `on_reject` 回环弧线、按需 Master Agent 呼出、就地改名、Event Bus、`Ctrl+K`/`Ctrl+H` 模糊切换器、Gate 审批弹窗、`StatusPill.qml` 可选顶栏胶囊、以及 `flow ui [--ssh|--wf|--toggle]` CLI 与 `Win+Tab` 统一入口）。
+- **Milestone 4（v0.2 实战加固，建议日常使用 1~2 周后按痛点推进）**：Git Worktree 自动生命周期管理（并行分支物理隔离与清理）、`flowd` 重启后接管既有远端 `flow-shim`、Level 3 交互式 PTY 静默/确认弹窗自动探测、`systemd --user` 单元化。
+- **Milestone 5（v0.3 可选增强）**：画布交互式建节点/拖拽连线、模板库管理与 Token/耗时可观测面板。

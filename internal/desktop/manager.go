@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"hyprflow/internal/ipc"
@@ -162,7 +164,7 @@ func (m *Manager) Reconcile() error {
 		// Window no longer exists in Hyprland -> clean up.
 		delete(m.byAddr, norm)
 		delete(m.byTask, taskID)
-		if rec.KittySock != "" {
+		if rec.KittySock != "" && (rec.PID <= 0 || syscall.Kill(rec.PID, 0) != nil) {
 			_ = os.Remove(rec.KittySock)
 		}
 	}
@@ -216,6 +218,22 @@ func (m *Manager) OpenOrFocusTask(taskID string) (WindowRecord, error) {
 	var detail taskDetailResp
 	if err := m.cfg.FlowClient.Call("task.get", map[string]any{"task_id": taskID}, &detail); err != nil {
 		return WindowRecord{}, fmt.Errorf("fetch task %s: %w", taskID, err)
+	}
+	if detail.Task.Kind == "gate" {
+		return WindowRecord{}, fmt.Errorf("gate node %q has no terminal session; use [A] Approve or [X] Reject", detail.Task.DisplayName)
+	}
+	// If a worker task has never been dispatched yet, auto-dispatch it so attaching enters a live PTY immediately.
+	if detail.Task.CurrentRunID == "" {
+		var run store.TaskRun
+		if err := m.cfg.FlowClient.Call("task.dispatch", map[string]any{"task_id": taskID}, &run); err != nil {
+			return WindowRecord{}, fmt.Errorf("auto-dispatch task %s: %w", taskID, err)
+		}
+		if run.Status == "queued_lock" || run.ID == "" {
+			return WindowRecord{}, fmt.Errorf("task %q is queued waiting for mutex lock", detail.Task.DisplayName)
+		}
+		if err := m.cfg.FlowClient.Call("task.get", map[string]any{"task_id": taskID}, &detail); err != nil {
+			return WindowRecord{}, fmt.Errorf("refetch task %s: %w", taskID, err)
+		}
 	}
 
 	return m.spawnForTask(detail.Workflow, detail.Task, "", "")
@@ -413,6 +431,20 @@ func (m *Manager) JumpToGate() (string, error) {
 	return fmt.Sprintf("focused orchestrator for gate %s (%s)", g.Task.DisplayName, g.WorkflowName), nil
 }
 
+func (m *Manager) isOrchestratorClient(c HyprClient) bool {
+	if c.Class == m.cfg.OrchestratorClass || c.InitialClass == m.cfg.OrchestratorClass {
+		return true
+	}
+	cls := strings.ToLower(c.Class)
+	initCls := strings.ToLower(c.InitialClass)
+	if cls == "org.quickshell" || cls == "quickshell" || initCls == "org.quickshell" || initCls == "quickshell" {
+		if strings.HasPrefix(strings.ToLower(c.Title), "hyprflow") || strings.HasPrefix(strings.ToLower(c.InitialTitle), "hyprflow") {
+			return true
+		}
+	}
+	return false
+}
+
 // FocusOrchestrator brings the xdg-toplevel orchestrator window to the current workspace and focuses it.
 func (m *Manager) FocusOrchestrator() error {
 	clients, err := m.cfg.Hyprland.Clients()
@@ -420,7 +452,7 @@ func (m *Manager) FocusOrchestrator() error {
 		return err
 	}
 	for _, c := range clients {
-		if c.Class == m.cfg.OrchestratorClass || c.InitialClass == m.cfg.OrchestratorClass {
+		if m.isOrchestratorClient(c) {
 			ws, werr := m.cfg.Hyprland.ActiveWorkspace()
 			if werr == nil && c.Workspace.ID != ws.ID {
 				_ = m.cfg.Hyprland.MoveToWorkspace(c.Address, FormatWorkspaceID(ws.ID))
@@ -428,7 +460,7 @@ func (m *Manager) FocusOrchestrator() error {
 			return m.cfg.Hyprland.FocusWindow(c.Address)
 		}
 	}
-	return fmt.Errorf("orchestrator window (class=%s) is not open", m.cfg.OrchestratorClass)
+	return fmt.Errorf("orchestrator window (class=%s or quickshell title=hyprflow*) is not open", m.cfg.OrchestratorClass)
 }
 
 // ToggleOrchestrator implements Win+Tab: brings orchestrator to current workspace, or stashes to special:flow if already focused.
@@ -439,7 +471,7 @@ func (m *Manager) ToggleOrchestrator() (string, error) {
 	}
 	var orch *HyprClient
 	for i := range clients {
-		if clients[i].Class == m.cfg.OrchestratorClass || clients[i].InitialClass == m.cfg.OrchestratorClass {
+		if m.isOrchestratorClient(clients[i]) {
 			orch = &clients[i]
 			break
 		}
