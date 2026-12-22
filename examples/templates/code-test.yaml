@@ -1,0 +1,37 @@
+name: "code-and-isolated-test"
+nodes:
+  - key: coder
+    display_name: "1. Implementation Agent"
+    kind: worker
+    adapter: mock
+    host: local
+    context_mode: resume
+    instruction: "根据需求修改代码并输出补丁文件。"
+    expected_artifacts: ["output.md"]
+
+  - key: tester
+    display_name: "2. Isolated Test Agent"
+    kind: worker
+    adapter: mock
+    host: local
+    context_mode: fresh
+    locks: ["board-01"]
+    instruction: "在干净上下文中独立验证上游产物，不共享编码对话历史。"
+    expected_artifacts: ["output.md"]
+
+  - key: review_gate
+    display_name: "3. Human Approval Gate"
+    kind: gate
+    instruction: "人工确认测试报告后放行合并。"
+
+edges:
+  - from: coder
+    to: tester
+    condition: on_pass
+  - from: tester
+    to: coder
+    condition: on_reject
+    max_loops: 3
+  - from: tester
+    to: review_gate
+    condition: on_pass
