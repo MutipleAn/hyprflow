@@ -1207,6 +1207,53 @@ func (e *Engine) StatusSummary() (protocol.StatusSummary, error) {
 	return sum, nil
 }
 
+type TaskDetail struct {
+	Task     store.Task     `json:"task"`
+	Workflow store.Workflow `json:"workflow"`
+}
+
+type GateItem struct {
+	Task         store.Task `json:"task"`
+	WorkflowName string     `json:"workflow_name"`
+}
+
+func (e *Engine) GetTaskDetail(taskID string) (TaskDetail, error) {
+	tk, err := e.cfg.Store.GetTask(taskID)
+	if err != nil {
+		return TaskDetail{}, err
+	}
+	wf, err := e.cfg.Store.GetWorkflow(tk.WfID)
+	if err != nil {
+		return TaskDetail{}, err
+	}
+	return TaskDetail{Task: tk, Workflow: wf}, nil
+}
+
+func (e *Engine) ListPendingGates() ([]GateItem, error) {
+	wfs, err := e.cfg.Store.ListWorkflows()
+	if err != nil {
+		return nil, err
+	}
+	var out []GateItem
+	for _, wf := range wfs {
+		tasks, _ := e.cfg.Store.ListTasksByWorkflow(wf.ID)
+		for _, t := range tasks {
+			if t.Status == "gate_pending" || t.Status == "waiting_input" {
+				out = append(out, GateItem{Task: t, WorkflowName: wf.DisplayName})
+			}
+		}
+	}
+	return out, nil
+}
+
+func (e *Engine) Ping() map[string]any {
+	hostname, _ := os.Hostname()
+	return map[string]any{
+		"host":           hostname,
+		"server_time_ms": time.Now().UnixMilli(),
+	}
+}
+
 func fileSHA256(path string) string {
 	f, err := os.Open(path)
 	if err != nil {

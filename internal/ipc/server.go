@@ -375,6 +375,21 @@ func (s *Server) dispatchRPC(method string, params json.RawMessage) (any, error)
 		}
 		return map[string]bool{"ok": true}, s.eng.HandleReport(rep)
 
+	case "task.get":
+		var p struct {
+			TaskID string `json:"task_id"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		return s.eng.GetTaskDetail(p.TaskID)
+
+	case "workflow.gates":
+		return s.eng.ListPendingGates()
+
+	case "system.ping":
+		return s.eng.Ping(), nil
+
 	case "status.summary":
 		return s.eng.StatusSummary()
 

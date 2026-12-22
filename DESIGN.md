@@ -93,5 +93,5 @@
 ## 8. 三阶段里程碑
 
 - **Milestone 1（已交付）**：纯 Go 后端 `flow` + 零依赖 `flow-shim`（SQLite WAL、5 原语 DAG 引擎、Raw PTY 透传、SSH 自动部署与单隧道接管、声明式 Adapter、3 级上报、Master/Worker MCP Server、全套 CLI 与单元测试）。
-- **Milestone 2**：Hyprland IPC（`.socket.sock` / `.socket2.sock`）窗口按需弹出/聚焦/边框着色 + Kitty `--listen-on` 改名热更新标题。
+- **Milestone 2（已交付）**：Hyprland 原生 `.socket.sock`/`.socket2.sock` 联动（按需弹出/防重复聚焦/Catppuccin 状态边框着色/Gate 跳转/`Win+Tab` 切换）+ Kitty `--listen-on` 改名热更新标题 + `flow connect --desktop` 单隧道跨机接管（含 RTT 测速与自动重连）+ `flow bridge --stdio --desktop` 预留 M3 Quickshell 桥接。
 - **Milestone 3**：Quickshell QML `FloatingWindow` DAG 雷达主控 + `Win + Tab` 呼出收起 + `Ctrl+K` 切换器。

@@ -2,20 +2,20 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"golang.org/x/term"
 	"hyprflow/internal/adapter"
+	"hyprflow/internal/desktop"
 	"hyprflow/internal/engine"
 	"hyprflow/internal/id"
 	"hyprflow/internal/ipc"
@@ -35,6 +35,16 @@ func main() {
 	switch os.Args[1] {
 	case "daemon":
 		cmdDaemon(os.Args[2:])
+	case "desktop":
+		cmdDesktop(os.Args[2:])
+	case "open":
+		cmdOpen(os.Args[2:])
+	case "views":
+		cmdViews(os.Args[2:])
+	case "jump-gate":
+		cmdJumpGate(os.Args[2:])
+	case "toggle-ui":
+		cmdToggleUI(os.Args[2:])
 	case "wf":
 		cmdWorkflow(os.Args[2:])
 	case "task":
@@ -63,20 +73,42 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Print(`hyprflow (flow) — Hyprland + Kitty Multi-Agent Taskflow Orchestrator (Milestone 1)
+	fmt.Print(`hyprflow (flow) — Hyprland + Kitty Multi-Agent Taskflow Orchestrator (Milestone 2)
 
-Usage:
-  flow daemon [--sock <path>] [--state-dir <dir>] [--adapters <file>]
-  flow wf     <new|list|state|load|rename> [flags]
-  flow task   <add|link|dispatch|gate|control|send|tail|rename> [flags]
-  flow attach [--sock <path>] [--master <wf_id> [--adapter <name>] | <task_id>]
-  flow mcp    --role <master|worker> [--wf <wf_id>] [--run <run_id> --token <tok>] [--sock <path>]
-  flow report --run <run_id> --token <tok> --status <done|need_human|blocked|failed|progress> [--verdict pass|reject] [--summary ...] [--artifact role=path]
-  flow rename [--sock <path>] <wf_id|task_id> <new_name>
-  flow status [--sock <path>] [--watch] [--json]
-  flow bridge --stdio [--sock <path>] [--wf <wf_id>]
-  flow connect <ssh-host> [--remote-sock <path>] [--local-sock <path>]
+Core Daemon & Orchestration (M1):
+  flow daemon    [--sock <path>] [--state-dir <dir>] [--adapters <file>]
+  flow wf        <new|list|state|load|rename> [flags]
+  flow task      <add|link|dispatch|gate|control|send|tail|rename> [flags]
+  flow attach    [--sock <path>] [--master <wf_id> [--adapter <name>] | <task_id>]
+  flow mcp       --role <master|worker> [--wf <wf_id>] [--run <run_id> --token <tok>] [--sock <path>]
+  flow report    --run <run_id> --token <tok> --status <done|need_human|blocked|failed|progress> [--verdict pass|reject] [--summary ...] [--artifact role=path]
+  flow rename    [--sock <path>] <wf_id|task_id> <new_name>
+  flow status    [--sock <path>] [--watch] [--json]
+
+Hyprland + Kitty Desktop & Cross-Machine Takeover (M2):
+  flow desktop   [--sock <path>] [--auto-stash-done] [--notify=true]
+  flow open      [--sock <path>] [--master <wf_id> [--adapter <name>] | <task_id>]
+  flow views     [--sock <path>] [list | close [--wf <wf_id> | <task_id>]]
+  flow jump-gate [--sock <path>]
+  flow toggle-ui [--class flow-orchestrator] [--special flow]
+  flow connect   <ssh-host | --list> [--remote-sock <path>] [--local-sock <path>] [--reconnect] [--desktop]
+  flow bridge    --stdio [--sock <path>] [--wf <wf_id>] [--desktop]
 `)
+}
+
+func newDesktopManager(sockPath string, autoStash, notify bool, orchClass, specialWS string) *desktop.Manager {
+	hypr, err := desktop.DiscoverHyprland()
+	if err != nil {
+		fatal(err)
+	}
+	return desktop.NewManager(desktop.ManagerConfig{
+		Hyprland:          hypr,
+		ControlSock:       sockPath,
+		OrchestratorClass: orchClass,
+		SpecialWorkspace:  specialWS,
+		AutoStashDone:     autoStash,
+		EnableNotify:      notify,
+	})
 }
 
 func cmdDaemon(args []string) {
@@ -123,6 +155,120 @@ func cmdDaemon(args []string) {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 	fmt.Fprintln(os.Stderr, "[flowd] shutting down...")
+}
+
+// cmdDesktop runs the local Hyprland + Kitty event coordinator (live border colors, hot title sync, gate notifications).
+func cmdDesktop(args []string) {
+	fs := flag.NewFlagSet("desktop", flag.ExitOnError)
+	sockPath := fs.String("sock", ipc.DefaultControlSock(), "flowd control socket (local or SSH-forwarded)")
+	autoStash := fs.Bool("auto-stash-done", false, "move completed worker Kitty windows to special:flow-done")
+	notify := fs.Bool("notify", true, "emit Hyprland/desktop notifications on GATE and FAILED events")
+	orchClass := fs.String("class", "flow-orchestrator", "orchestrator window class")
+	specialWS := fs.String("special", "flow", "special workspace name for Win+Tab toggle")
+	_ = fs.Parse(args)
+
+	mgr := newDesktopManager(*sockPath, *autoStash, *notify, *orchClass, *specialWS)
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	fmt.Fprintf(os.Stderr, "[flow desktop] syncing Hyprland + Kitty with %s (auto-stash-done=%v, notify=%v)\n", *sockPath, *autoStash, *notify)
+	if err := mgr.Watch(ctx); err != nil && err != context.Canceled {
+		fatal(err)
+	}
+}
+
+// cmdOpen opens a Kitty window on demand via Hyprland or focuses it if already open anywhere.
+func cmdOpen(args []string) {
+	fs := flag.NewFlagSet("open", flag.ExitOnError)
+	sockPath := fs.String("sock", ipc.DefaultControlSock(), "control socket")
+	masterWf := fs.String("master", "", "workflow id to open/focus Master Agent")
+	adName := fs.String("adapter", "", "adapter override for Master Agent")
+	_ = fs.Parse(args)
+
+	mgr := newDesktopManager(*sockPath, false, false, "", "")
+	var rec desktop.WindowRecord
+	var err error
+	if *masterWf != "" {
+		rec, err = mgr.OpenOrFocusMaster(*masterWf, *adName)
+	} else {
+		if fs.NArg() < 1 {
+			fatal(fmt.Errorf("usage: flow open [--master <wf_id> | <task_id>]"))
+		}
+		rec, err = mgr.OpenOrFocusTask(fs.Arg(0))
+	}
+	if err != nil {
+		fatal(err)
+	}
+	printJSON(rec)
+}
+
+func cmdViews(args []string) {
+	sub := "list"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	}
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("views list", flag.ExitOnError)
+		sockPath := fs.String("sock", ipc.DefaultControlSock(), "control socket")
+		_ = fs.Parse(rest)
+		mgr := newDesktopManager(*sockPath, false, false, "", "")
+		printJSON(mgr.ListViews())
+
+	case "close":
+		fs := flag.NewFlagSet("views close", flag.ExitOnError)
+		sockPath := fs.String("sock", ipc.DefaultControlSock(), "control socket")
+		wfID := fs.String("wf", "", "close only views belonging to this workflow id")
+		_ = fs.Parse(rest)
+		mgr := newDesktopManager(*sockPath, false, false, "", "")
+		if fs.NArg() > 0 {
+			if err := mgr.CloseView(fs.Arg(0)); err != nil {
+				fatal(err)
+			}
+			fmt.Println("ok")
+			return
+		}
+		n, err := mgr.CloseAllViews(*wfID)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Printf("closed %d view(s)\n", n)
+
+	default:
+		fatal(fmt.Errorf("usage: flow views [list | close [--wf <wf_id> | <task_id>]]"))
+	}
+}
+
+func cmdJumpGate(args []string) {
+	fs := flag.NewFlagSet("jump-gate", flag.ExitOnError)
+	sockPath := fs.String("sock", ipc.DefaultControlSock(), "control socket")
+	orchClass := fs.String("class", "flow-orchestrator", "orchestrator window class")
+	_ = fs.Parse(args)
+
+	mgr := newDesktopManager(*sockPath, false, false, *orchClass, "")
+	msg, err := mgr.JumpToGate()
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Println(msg)
+}
+
+func cmdToggleUI(args []string) {
+	fs := flag.NewFlagSet("toggle-ui", flag.ExitOnError)
+	sockPath := fs.String("sock", ipc.DefaultControlSock(), "control socket")
+	orchClass := fs.String("class", "flow-orchestrator", "orchestrator window class")
+	specialWS := fs.String("special", "flow", "special workspace name")
+	_ = fs.Parse(args)
+
+	mgr := newDesktopManager(*sockPath, false, false, *orchClass, *specialWS)
+	state, err := mgr.ToggleOrchestrator()
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Println(state)
 }
 
 func cmdWorkflow(args []string) {
@@ -488,7 +634,6 @@ func cmdAttach(args []string) {
 		for {
 			n, err := os.Stdin.Read(buf)
 			if n > 0 {
-				// 0x1c = Ctrl+\ manual detach shortcut (closing Kitty window also detaches cleanly)
 				if n == 1 && buf[0] == 0x1c {
 					doneCh <- io.EOF
 					return
@@ -565,7 +710,6 @@ func cmdReport(args []string) {
 	}
 
 	if err := ipc.SubmitCallbackReport(*sock, rep); err != nil {
-		// Automatic fallback: write atomic report.json if callback socket is unreachable
 		if rf := os.Getenv("FLOW_REPORT_FILE"); rf != "" {
 			raw, _ := json.Marshal(rep)
 			tmp := rf + ".tmp"
@@ -621,13 +765,31 @@ func cmdStatus(args []string) {
 	}
 }
 
-// cmdBridge provides NDJSON over stdio for Milestone 3 Quickshell UI integration.
+// cmdBridge provides NDJSON over stdio for Milestone 3 Quickshell UI, supporting both flowd RPC and local desktop.* actions.
 func cmdBridge(args []string) {
 	fs := flag.NewFlagSet("bridge", flag.ExitOnError)
 	sock := fs.String("sock", ipc.DefaultControlSock(), "control socket")
 	wfFilter := fs.String("wf", "*", "workflow filter")
+	enableDesktop := fs.Bool("desktop", false, "enable local Hyprland + Kitty desktop.* RPC methods & live border sync")
+	autoStash := fs.Bool("auto-stash-done", false, "auto-stash done worker windows when --desktop is enabled")
 	_ = fs.Bool("stdio", true, "run NDJSON bridge on stdio")
 	_ = fs.Parse(args)
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	var mgr *desktop.Manager
+	if *enableDesktop {
+		if hypr, err := desktop.DiscoverHyprland(); err == nil {
+			mgr = desktop.NewManager(desktop.ManagerConfig{
+				Hyprland:      hypr,
+				ControlSock:   *sock,
+				AutoStashDone: *autoStash,
+				EnableNotify:  true,
+			})
+			go func() { _ = mgr.Watch(ctx) }()
+		}
+	}
 
 	client := ipc.NewClient(*sock)
 	conn, err := client.OpenSubscribe(*wfFilter, 0)
@@ -636,9 +798,10 @@ func cmdBridge(args []string) {
 	}
 	defer conn.Close()
 
-	// Forward live events to stdout
+	// Forward live flowd events to stdout
 	go func() {
 		sc := bufio.NewScanner(conn)
+		sc.Buffer(make([]byte, 16*1024), 1024*1024)
 		for sc.Scan() {
 			fmt.Printf(`{"type":"event","data":%s}`+"\n", sc.Text())
 		}
@@ -646,68 +809,173 @@ func cmdBridge(args []string) {
 
 	// Accept RPC requests on stdin
 	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 16*1024), 1024*1024)
 	for sc.Scan() {
 		var req protocol.RPCRequest
 		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
 			continue
 		}
 		var res json.RawMessage
-		err := client.Call(req.Method, req.Params, &res)
-		resp := protocol.RPCResponse{ID: req.ID, OK: err == nil, Result: res}
-		if err != nil {
-			resp.Error = err.Error()
+		var callErr error
+
+		if strings.HasPrefix(req.Method, "desktop.") {
+			res, callErr = handleDesktopBridgeRPC(mgr, *sock, req.Method, req.Params)
+		} else {
+			callErr = client.Call(req.Method, req.Params, &res)
+		}
+
+		resp := protocol.RPCResponse{ID: req.ID, OK: callErr == nil, Result: res}
+		if callErr != nil {
+			resp.Error = callErr.Error()
 		}
 		b, _ := json.Marshal(resp)
 		fmt.Printf(`{"type":"rpc","data":%s}`+"\n", string(b))
 	}
 }
 
-// cmdConnect opens a single OpenSSH Unix Socket forwarding tunnel (-L) for cross-machine takeover.
+func handleDesktopBridgeRPC(mgr *desktop.Manager, sockPath, method string, params json.RawMessage) (json.RawMessage, error) {
+	if method == "desktop.connections" {
+		conns, err := desktop.ListConnections()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(conns)
+	}
+	if method == "desktop.ping" {
+		ms, err := desktop.MeasureSockLatency(sockPath)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"latency_ms": ms, "sock": sockPath})
+	}
+	if mgr == nil {
+		return nil, fmt.Errorf("desktop integration unavailable (start bridge with --desktop inside Hyprland)")
+	}
+
+	switch method {
+	case "desktop.open_task":
+		var p struct {
+			TaskID string `json:"task_id"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		rec, err := mgr.OpenOrFocusTask(p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(rec)
+
+	case "desktop.open_master":
+		var p struct {
+			WfID    string `json:"wf_id"`
+			Adapter string `json:"adapter"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		rec, err := mgr.OpenOrFocusMaster(p.WfID, p.Adapter)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(rec)
+
+	case "desktop.close_view":
+		var p struct {
+			TaskID string `json:"task_id"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		return json.RawMessage(`{"ok":true}`), mgr.CloseView(p.TaskID)
+
+	case "desktop.close_views":
+		var p struct {
+			WfID string `json:"wf_id"`
+		}
+		_ = json.Unmarshal(params, &p)
+		n, err := mgr.CloseAllViews(p.WfID)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]int{"closed": n})
+
+	case "desktop.list_views":
+		return json.Marshal(mgr.ListViews())
+
+	case "desktop.jump_gate":
+		msg, err := mgr.JumpToGate()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]string{"message": msg})
+
+	case "desktop.toggle_ui":
+		state, err := mgr.ToggleOrchestrator()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]string{"state": state})
+
+	default:
+		return nil, fmt.Errorf("unknown desktop rpc method %q", method)
+	}
+}
+
+// cmdConnect manages single-tunnel OpenSSH Unix Socket forwarding for cross-device takeover.
 func cmdConnect(args []string) {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	remoteSock := fs.String("remote-sock", "~/.local/run/flowd/control.sock", "remote flowd control.sock path")
 	localSock := fs.String("local-sock", "", "local forwarded socket path")
+	reconnect := fs.Bool("reconnect", true, "auto-reconnect if SSH tunnel drops")
+	withDesktop := fs.Bool("desktop", false, "also run local Hyprland + Kitty desktop coordinator against this tunnel")
+	listOnly := fs.Bool("list", false, "list active SSH takeover connections with live RTT")
 	_ = fs.Parse(args)
+
+	if *listOnly {
+		conns, err := desktop.ListConnections()
+		if err != nil {
+			fatal(err)
+		}
+		printJSON(conns)
+		return
+	}
+
 	if fs.NArg() < 1 {
-		fatal(fmt.Errorf("usage: flow connect <ssh-host>"))
+		fatal(fmt.Errorf("usage: flow connect <ssh-host | --list> [--desktop] [--reconnect=true]"))
 	}
 	host := fs.Arg(0)
-	loc := *localSock
-	if loc == "" {
-		home, _ := os.UserHomeDir()
-		safeHost := strings.NewReplacer("@", "_", ":", "_", "/", "_").Replace(host)
-		loc = filepath.Join(home, ".cache", "flow", safeHost+".sock")
-	}
-	_ = os.MkdirAll(filepath.Dir(loc), 0o700)
-	_ = os.Remove(loc)
 
-	// Resolve remote ~ to absolute path via one-shot ssh probe
-	rem := *remoteSock
-	if strings.HasPrefix(rem, "~/") {
-		out, err := exec.Command("ssh", host, "printf %s \"$HOME\"").Output()
-		if err != nil {
-			fatal(fmt.Errorf("resolve remote $HOME on %s: %w", host, err))
-		}
-		rem = strings.TrimSpace(string(out)) + strings.TrimPrefix(rem, "~")
-	}
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
 
-	fmt.Fprintf(os.Stderr, "[flow connect] forwarding %s -> %s:%s\n", loc, host, rem)
-	fmt.Fprintf(os.Stderr, "[flow connect] in another terminal run: export FLOW_SOCK=%s\n", loc)
-
-	cmd := exec.Command("ssh", "-N",
-		"-o", "ExitOnForwardFailure=yes",
-		"-o", "ServerAliveInterval=15",
-		"-L", fmt.Sprintf("%s:%s", loc, rem),
-		host,
-	)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
+	var desktopStarted bool
+	err := desktop.RunTakeoverTunnel(ctx, desktop.TunnelConfig{
+		Host:       host,
+		RemoteSock: *remoteSock,
+		LocalSock:  *localSock,
+		Reconnect:  *reconnect,
+		OnReady: func(meta desktop.ConnectionMeta) {
+			fmt.Fprintf(os.Stderr, "[flow connect] connected to %s (RTT %dms)\n", meta.Host, meta.LatencyMS)
+			fmt.Fprintf(os.Stderr, "[flow connect] local sock: %s -> %s:%s\n", meta.LocalSock, meta.Host, meta.RemoteSock)
+			fmt.Fprintf(os.Stderr, "[flow connect] export FLOW_SOCK=%s\n", meta.LocalSock)
+			if *withDesktop && !desktopStarted {
+				desktopStarted = true
+				if hypr, herr := desktop.DiscoverHyprland(); herr == nil {
+					mgr := desktop.NewManager(desktop.ManagerConfig{
+						Hyprland:     hypr,
+						ControlSock:  meta.LocalSock,
+						EnableNotify: true,
+					})
+					fmt.Fprintf(os.Stderr, "[flow connect] started Hyprland + Kitty desktop coordinator for %s\n", meta.Host)
+					go func() { _ = mgr.Watch(ctx) }()
+				}
+			}
+		},
+	})
+	if err != nil && err != context.Canceled {
 		fatal(err)
 	}
-	time.Sleep(300 * time.Millisecond)
-	_ = cmd.Wait()
 }
 
 func printJSON(v any) {
