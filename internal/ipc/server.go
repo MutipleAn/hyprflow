@@ -156,10 +156,12 @@ func (s *Server) handleControlConn(conn net.Conn) {
 
 func (s *Server) serveSubscribe(wfFilter string, afterSeq int64, conn net.Conn) {
 	enc := json.NewEncoder(conn)
-	if backlog, err := s.eng.ListEventsAfter(wfFilter, afterSeq, 200); err == nil {
-		for _, ev := range backlog {
-			if err := enc.Encode(ev); err != nil {
-				return
+	if afterSeq >= 0 {
+		if backlog, err := s.eng.ListEventsAfter(wfFilter, afterSeq, 200); err == nil {
+			for _, ev := range backlog {
+				if err := enc.Encode(ev); err != nil {
+					return
+				}
 			}
 		}
 	}

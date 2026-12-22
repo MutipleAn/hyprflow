@@ -12,8 +12,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/term"
 	"hyprflow/internal/adapter"
@@ -82,7 +84,7 @@ func printUsage() {
 Core Daemon & Orchestration (M1):
   flow daemon    [--sock <path>] [--state-dir <dir>] [--adapters <file>]
   flow wf        <new|list|state|load|rename> [flags]
-  flow task      <add|link|dispatch|gate|control|send|tail|rename> [flags]
+  flow task      <add|link|delete|dispatch|gate|control|send|tail|rename> [flags]
   flow attach    [--sock <path>] [--master <wf_id> [--adapter <name>] | <task_id>]
   flow mcp       --role <master|worker> [--wf <wf_id>] [--run <run_id> --token <tok>] [--sock <path>]
   flow report    --run <run_id> --token <tok> --status <done|need_human|blocked|failed|progress> [--verdict pass|reject] [--summary ...] [--artifact role=path]
@@ -415,10 +417,7 @@ func cmdWorkflow(args []string) {
 		if fs.NArg() > 0 {
 			name = fs.Arg(0)
 		}
-		wd := *workdir
-		if wd == "" {
-			wd, _ = os.Getwd()
-		}
+		wd := strings.TrimSpace(*workdir)
 		var wf store.Workflow
 		if err := ipc.NewClient(*sock).Call("workflow.create", map[string]any{"display_name": name, "workdir": wd}, &wf); err != nil {
 			fatal(err)
@@ -552,20 +551,35 @@ func cmdTask(args []string) {
 		}
 		fmt.Println("ok")
 
+	case "delete":
+		fs := flag.NewFlagSet("task delete", flag.ExitOnError)
+		sock := fs.String("sock", ipc.DefaultControlSock(), "control socket")
+		force := fs.Bool("force", false, "cancel and delete if task is currently running")
+		_ = fs.Parse(rest)
+		if fs.NArg() < 1 {
+			fatal(fmt.Errorf("usage: flow task delete [--force] <task_id>"))
+		}
+		if err := ipc.NewClient(*sock).Call("task.delete", map[string]any{"task_id": fs.Arg(0), "force": *force}, nil); err != nil {
+			fatal(err)
+		}
+		fmt.Println("ok")
+
 	case "dispatch":
 		fs := flag.NewFlagSet("task dispatch", flag.ExitOnError)
 		sock := fs.String("sock", ipc.DefaultControlSock(), "control socket")
 		instr := fs.String("instruction", "", "override instruction")
 		ctxMode := fs.String("context", "", "override context_mode")
+		force := fs.Bool("force", false, "bypass upstream on_pass dependency checks")
 		_ = fs.Parse(rest)
 		if fs.NArg() < 1 {
-			fatal(fmt.Errorf("usage: flow task dispatch <task_id>"))
+			fatal(fmt.Errorf("usage: flow task dispatch [--force] <task_id>"))
 		}
 		var run store.TaskRun
 		err := ipc.NewClient(*sock).Call("task.dispatch", engine.DispatchRequest{
 			TaskID:      fs.Arg(0),
 			Instruction: *instr,
 			ContextMode: *ctxMode,
+			Force:       *force,
 		}, &run)
 		if err != nil {
 			fatal(err)
@@ -943,18 +957,56 @@ func cmdBridge(args []string) {
 	}
 
 	client := ipc.NewClient(*sock)
-	conn, err := client.OpenSubscribe(*wfFilter, 0)
-	if err != nil {
-		fatal(err)
-	}
-	defer conn.Close()
+	defer client.Close()
 
-	// Forward live flowd events to stdout
+	var outMu sync.Mutex
+	writeLine := func(line string) {
+		outMu.Lock()
+		fmt.Println(line)
+		outMu.Unlock()
+	}
+
+	// Forward live flowd events to stdout with automatic reconnect and UI resync.
 	go func() {
-		sc := bufio.NewScanner(conn)
-		sc.Buffer(make([]byte, 16*1024), 1024*1024)
-		for sc.Scan() {
-			fmt.Printf(`{"type":"event","data":%s}`+"\n", sc.Text())
+		var lastSeq int64 = -1
+		connectedOnce := false
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			conn, err := client.OpenSubscribe(*wfFilter, lastSeq)
+			if err != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(1500 * time.Millisecond):
+					continue
+				}
+			}
+			if connectedOnce {
+				writeLine(`{"type":"resync"}`)
+			}
+			connectedOnce = true
+
+			sc := bufio.NewScanner(conn)
+			sc.Buffer(make([]byte, 16*1024), 1024*1024)
+			for sc.Scan() {
+				raw := sc.Text()
+				var meta struct {
+					Seq int64 `json:"seq"`
+				}
+				if json.Unmarshal([]byte(raw), &meta) == nil && meta.Seq > lastSeq {
+					lastSeq = meta.Seq
+				}
+				writeLine(`{"type":"event","data":` + raw + `}`)
+			}
+			_ = conn.Close()
+
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(1 * time.Second):
+			}
 		}
 	}()
 
@@ -970,7 +1022,7 @@ func cmdBridge(args []string) {
 		var callErr error
 
 		if strings.HasPrefix(req.Method, "desktop.") {
-			res, callErr = handleDesktopBridgeRPC(mgr, *sock, req.Method, req.Params)
+			res, callErr = handleDesktopBridgeRPC(mgr, client, *sock, req.Method, req.Params)
 		} else {
 			callErr = client.Call(req.Method, req.Params, &res)
 		}
@@ -980,11 +1032,11 @@ func cmdBridge(args []string) {
 			resp.Error = callErr.Error()
 		}
 		b, _ := json.Marshal(resp)
-		fmt.Printf(`{"type":"rpc","data":%s}`+"\n", string(b))
+		writeLine(`{"type":"rpc","data":` + string(b) + `}`)
 	}
 }
 
-func handleDesktopBridgeRPC(mgr *desktop.Manager, sockPath, method string, params json.RawMessage) (json.RawMessage, error) {
+func handleDesktopBridgeRPC(mgr *desktop.Manager, client *ipc.Client, sockPath, method string, params json.RawMessage) (json.RawMessage, error) {
 	if method == "desktop.connections" {
 		conns, err := desktop.ListConnections()
 		if err != nil {
@@ -993,11 +1045,16 @@ func handleDesktopBridgeRPC(mgr *desktop.Manager, sockPath, method string, param
 		return json.Marshal(conns)
 	}
 	if method == "desktop.ping" {
-		ms, err := desktop.MeasureSockLatency(sockPath)
+		info, err := desktop.PingSockWithClient(client)
 		if err != nil {
 			return nil, err
 		}
-		return json.Marshal(map[string]any{"latency_ms": ms, "sock": sockPath})
+		return json.Marshal(map[string]any{
+			"latency_ms":      info.LatencyMS,
+			"host":            info.Host,
+			"default_workdir": info.DefaultWorkdir,
+			"sock":            sockPath,
+		})
 	}
 	if mgr == nil {
 		return nil, fmt.Errorf("desktop integration unavailable (start bridge with --desktop inside Hyprland)")

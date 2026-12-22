@@ -45,6 +45,7 @@ type DispatchRequest struct {
 	Instruction      string   `json:"instruction,omitempty"`
 	InputArtifactIDs []string `json:"input_artifact_ids,omitempty"`
 	ContextMode      string   `json:"context_mode,omitempty"`
+	Force            bool     `json:"force,omitempty"`
 }
 
 type Engine struct {
@@ -122,12 +123,21 @@ func (e *Engine) ListEventsAfter(wfID string, afterSeq int64, limit int) ([]stor
 
 // --- Workflows ---
 
+func (e *Engine) defaultWorkdir() string {
+	if e.cfg.Adapters != nil {
+		return e.cfg.Adapters.EffectiveDefaultWorkdir()
+	}
+	wd, _ := os.Getwd()
+	return wd
+}
+
 func (e *Engine) CreateWorkflow(displayName, workdir string) (store.Workflow, error) {
 	if strings.TrimSpace(displayName) == "" {
 		displayName = "workflow"
 	}
+	workdir = adapter.ExpandHome(workdir)
 	if workdir == "" {
-		workdir, _ = os.Getwd()
+		workdir = e.defaultWorkdir()
 	}
 	wf := store.Workflow{
 		ID:          id.New("wf"),
@@ -389,7 +399,7 @@ func (e *Engine) spawnMasterSession(wf store.Workflow, tk store.Task) error {
 	if workdir == "" {
 		workdir = wf.Workdir
 	}
-	cmdArgs, err := adapter.RenderCommand(prof, "fresh", "", map[string]string{
+	cmdArgs, err := adapter.RenderMasterCommand(prof, map[string]string{
 		"mcp_config": mcpCfgPath,
 		"workdir":    workdir,
 		"wf_id":      wf.ID,
@@ -421,6 +431,9 @@ func (e *Engine) spawnMasterSession(wf store.Workflow, tk store.Task) error {
 		"FLOW_SOCK=" + e.cfg.ControlSock,
 		"FLOW_MCP_CONFIG=" + mcpCfgPath,
 	}
+	for k, v := range prof.Env {
+		env = append(env, k+"="+v)
+	}
 	err = e.cfg.Transport.Spawn(transport.SpawnSpec{
 		SessionID: ptyID,
 		Host:      "local",
@@ -432,6 +445,7 @@ func (e *Engine) spawnMasterSession(wf store.Workflow, tk store.Task) error {
 			ec := code
 			_ = e.cfg.Store.FinishRun(runID, "done", "", "Master session closed", &ec)
 			_ = e.cfg.Store.UpdateTaskStatus(tk.ID, "idle", runID)
+			e.emit(wf.ID, tk.ID, "task.status", map[string]any{"status": "idle", "run_id": runID, "exit_code": code})
 		},
 	})
 	if err != nil {
@@ -456,11 +470,33 @@ func (e *Engine) DispatchTask(req DispatchRequest) (store.TaskRun, error) {
 		return store.TaskRun{}, err
 	}
 
+	if !req.Force {
+		if edges, eerr := e.cfg.Store.ListEdgesByWorkflow(wf.ID); eerr == nil {
+			if tasks, terr := e.cfg.Store.ListTasksByWorkflow(wf.ID); terr == nil {
+				taskByID := make(map[string]store.Task, len(tasks))
+				for _, t := range tasks {
+					taskByID[t.ID] = t
+				}
+				if unmet := listUnmetUpstreams(tk.ID, edges, taskByID); len(unmet) > 0 {
+					return store.TaskRun{}, fmt.Errorf("upstream dependencies not done (%s); complete them first or pass force=true", strings.Join(unmet, ", "))
+				}
+			}
+		}
+	}
+
 	if tk.Kind == "gate" {
 		_ = e.cfg.Store.UpdateTaskStatus(tk.ID, "gate_pending", "")
 		_ = e.cfg.Store.UpdateWorkflowStatus(wf.ID, "waiting_gate")
 		e.emit(wf.ID, tk.ID, "gate.hit", map[string]any{"display_name": tk.DisplayName, "reason": "human approval required"})
 		return store.TaskRun{}, nil
+	}
+
+	prof, err := e.cfg.Adapters.Get(tk.Adapter)
+	if err != nil {
+		return store.TaskRun{}, err
+	}
+	if err := adapter.ValidateRequiredEnv(prof); err != nil {
+		return store.TaskRun{}, fmt.Errorf("adapter %q preflight failed: %w", tk.Adapter, err)
 	}
 
 	runID := id.New("run")
@@ -527,12 +563,6 @@ func (e *Engine) DispatchTask(req DispatchRequest) (store.TaskRun, error) {
 			_, _ = e.cfg.Store.ReleaseLocksByRun(runID)
 			return store.TaskRun{}, fmt.Errorf("sync ssh inputs: %w", err)
 		}
-	}
-
-	prof, err := e.cfg.Adapters.Get(tk.Adapter)
-	if err != nil {
-		_, _ = e.cfg.Store.ReleaseLocksByRun(runID)
-		return store.TaskRun{}, err
 	}
 
 	workdir := tk.Workdir
@@ -881,6 +911,7 @@ func (e *Engine) advanceDAG(fromTask store.Task, verdict, summary string, produc
 				TaskID:           ed.ToTaskID,
 				Instruction:      instr,
 				InputArtifactIDs: producedArtifactIDs,
+				Force:            true,
 			})
 		}
 		if !matchedReject {
@@ -933,7 +964,8 @@ func (e *Engine) advanceDAG(fromTask store.Task, verdict, summary string, produc
 	}
 }
 
-func isFanInReady(targetID string, edges []store.TaskEdge, taskByID map[string]store.Task) bool {
+func listUnmetUpstreams(targetID string, edges []store.TaskEdge, taskByID map[string]store.Task) []string {
+	var unmet []string
 	for _, ed := range edges {
 		if ed.ToTaskID != targetID {
 			continue
@@ -942,11 +974,23 @@ func isFanInReady(targetID string, edges []store.TaskEdge, taskByID map[string]s
 			continue
 		}
 		up, ok := taskByID[ed.FromTaskID]
-		if !ok || up.Status != "done" {
-			return false
+		if !ok {
+			unmet = append(unmet, ed.FromTaskID+"(missing)")
+			continue
+		}
+		if up.Status != "done" {
+			label := up.DisplayName
+			if label == "" {
+				label = up.ID
+			}
+			unmet = append(unmet, fmt.Sprintf("%s=%s", label, up.Status))
 		}
 	}
-	return true
+	return unmet
+}
+
+func isFanInReady(targetID string, edges []store.TaskEdge, taskByID map[string]store.Task) bool {
+	return len(listUnmetUpstreams(targetID, edges, taskByID)) == 0
 }
 
 func (e *Engine) collectUpstreamArtifactIDs(wfID, targetID string, edges []store.TaskEdge) []string {
@@ -1040,7 +1084,7 @@ func (e *Engine) ResolveGate(taskID, decision, feedback, loopToTaskID string) er
 			if feedback != "" {
 				instr = fmt.Sprintf("%s\n\n[Human Gate Feedback]: %s", instr, feedback)
 			}
-			_, err = e.DispatchTask(DispatchRequest{TaskID: loopToTaskID, Instruction: instr})
+			_, err = e.DispatchTask(DispatchRequest{TaskID: loopToTaskID, Instruction: instr, Force: true})
 			return err
 		}
 		e.advanceDAG(tk, "reject", feedback, nil)
@@ -1249,8 +1293,9 @@ func (e *Engine) ListPendingGates() ([]GateItem, error) {
 func (e *Engine) Ping() map[string]any {
 	hostname, _ := os.Hostname()
 	return map[string]any{
-		"host":           hostname,
-		"server_time_ms": time.Now().UnixMilli(),
+		"host":            hostname,
+		"default_workdir": e.defaultWorkdir(),
+		"server_time_ms":  time.Now().UnixMilli(),
 	}
 }
 

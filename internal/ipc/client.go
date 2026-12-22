@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"hyprflow/internal/protocol"
 )
@@ -38,6 +39,9 @@ func DefaultStateDir() string {
 
 type Client struct {
 	sockPath string
+	mu       sync.Mutex
+	conn     net.Conn
+	reader   *bufio.Reader
 }
 
 func NewClient(sockPath string) *Client {
@@ -47,18 +51,42 @@ func NewClient(sockPath string) *Client {
 	return &Client{sockPath: sockPath}
 }
 
-func (c *Client) Call(method string, params any, out any) error {
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.resetLocked()
+}
+
+func (c *Client) resetLocked() error {
+	var err error
+	if c.conn != nil {
+		err = c.conn.Close()
+		c.conn = nil
+	}
+	c.reader = nil
+	return err
+}
+
+func (c *Client) ensureRPCLocked() (reused bool, err error) {
+	if c.conn != nil && c.reader != nil {
+		return true, nil
+	}
 	conn, err := net.Dial("unix", c.sockPath)
 	if err != nil {
-		return fmt.Errorf("connect flowd (%s): %w (is `flow daemon` running?)", c.sockPath, err)
+		return false, fmt.Errorf("connect flowd (%s): %w (is `flow daemon` running?)", c.sockPath, err)
 	}
-	defer conn.Close()
-
 	if _, err := fmt.Fprintln(conn, protocol.ModeRPC); err != nil {
-		return err
+		_ = conn.Close()
+		return false, err
 	}
+	c.conn = conn
+	c.reader = bufio.NewReader(conn)
+	return false, nil
+}
 
+func (c *Client) Call(method string, params any, out any) error {
 	var rawParams json.RawMessage
+	var err error
 	if params != nil {
 		rawParams, err = json.Marshal(params)
 		if err != nil {
@@ -69,28 +97,47 @@ func (c *Client) Call(method string, params any, out any) error {
 	if err != nil {
 		return err
 	}
-	if _, err := conn.Write(append(reqBytes, '\n')); err != nil {
-		return err
-	}
+	reqBytes = append(reqBytes, '\n')
 
-	r := bufio.NewReader(conn)
-	line, err := r.ReadBytes('\n')
-	if err != nil {
-		return fmt.Errorf("read rpc response: %w", err)
-	}
-	var resp protocol.RPCResponse
-	if err := json.Unmarshal(line, &resp); err != nil {
-		return fmt.Errorf("decode rpc response: %w", err)
-	}
-	if !resp.OK {
-		return errors.New(resp.Error)
-	}
-	if out != nil && len(resp.Result) > 0 {
-		if err := json.Unmarshal(resp.Result, out); err != nil {
-			return fmt.Errorf("unmarshal rpc result: %w", err)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		reused, err := c.ensureRPCLocked()
+		if err != nil {
+			return err
 		}
+		if _, err := c.conn.Write(reqBytes); err != nil {
+			_ = c.resetLocked()
+			if reused && attempt == 0 {
+				continue
+			}
+			return err
+		}
+		line, err := c.reader.ReadBytes('\n')
+		if err != nil {
+			_ = c.resetLocked()
+			if reused && attempt == 0 {
+				continue
+			}
+			return fmt.Errorf("read rpc response: %w", err)
+		}
+		var resp protocol.RPCResponse
+		if err := json.Unmarshal(line, &resp); err != nil {
+			_ = c.resetLocked()
+			return fmt.Errorf("decode rpc response: %w", err)
+		}
+		if !resp.OK {
+			return errors.New(resp.Error)
+		}
+		if out != nil && len(resp.Result) > 0 {
+			if err := json.Unmarshal(resp.Result, out); err != nil {
+				return fmt.Errorf("unmarshal rpc result: %w", err)
+			}
+		}
+		return nil
 	}
-	return nil
+	return fmt.Errorf("rpc call failed after reconnect")
 }
 
 // OpenAttach dials control.sock and switches the connection into raw binary ptyframe mode.

@@ -37,6 +37,35 @@ Rectangle {
             taskSelected(selectedTaskId);
         }
         edgeCanvas.requestPaint();
+        Qt.callLater(ensureSelectedVisible);
+    }
+
+    function ensureSelectedVisible() {
+        if (!selectedTaskId || !layoutData || !layoutData.nodes) return;
+        var node = null;
+        for (var i = 0; i < layoutData.nodes.length; i++) {
+            if (layoutData.nodes[i].id === selectedTaskId) {
+                node = layoutData.nodes[i];
+                break;
+            }
+        }
+        if (!node || flick.width <= 0 || flick.height <= 0) return;
+
+        var margin = 28;
+        var maxX = Math.max(0, flick.contentWidth - flick.width);
+        var maxY = Math.max(0, flick.contentHeight - flick.height);
+
+        if (node.y - margin < flick.contentY) {
+            flick.contentY = Math.max(0, node.y - margin);
+        } else if (node.y + node.h + margin > flick.contentY + flick.height) {
+            flick.contentY = Math.min(maxY, node.y + node.h + margin - flick.height);
+        }
+
+        if (node.x - margin < flick.contentX) {
+            flick.contentX = Math.max(0, node.x - margin);
+        } else if (node.x + node.w + margin > flick.contentX + flick.width) {
+            flick.contentX = Math.min(maxX, node.x + node.w + margin - flick.width);
+        }
     }
 
     function navigate(dir) {
@@ -45,11 +74,14 @@ Rectangle {
             selectedTaskId = nextId;
             taskSelected(nextId);
         }
+        ensureSelectedVisible();
     }
 
     onTasksChanged: recompute()
     onEdgesChanged: recompute()
     onWidthChanged: recompute()
+    onHeightChanged: Qt.callLater(ensureSelectedVisible)
+    onSelectedTaskIdChanged: Qt.callLater(ensureSelectedVisible)
 
     // Subtle dark blueprint grid background
     Canvas {
@@ -135,6 +167,13 @@ Rectangle {
         contentWidth: Math.max(width, layoutData.width)
         contentHeight: Math.max(height, layoutData.height)
         boundsBehavior: Flickable.StopAtBounds
+
+        ScrollBar.vertical: ScrollBar {
+            policy: ScrollBar.AsNeeded
+        }
+        ScrollBar.horizontal: ScrollBar {
+            policy: ScrollBar.AsNeeded
+        }
 
         Item {
             width: flick.contentWidth

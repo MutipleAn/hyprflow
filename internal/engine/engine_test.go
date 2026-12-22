@@ -149,3 +149,41 @@ func TestCrossWorkflowMutexLock(t *testing.T) {
 	_ = eng.ControlTask(t2.ID, "cancel")
 	_ = os.RemoveAll(eng.cfg.StateDir)
 }
+
+func TestDispatchBlocksUnmetUpstreamsAndMissingEnv(t *testing.T) {
+	eng := newTestEngine(t)
+	eng.cfg.Adapters.Adapters["need_env"] = adapter.Profile{
+		Mode:        "oneshot",
+		CmdOneshot:  []string{"sleep", "5"},
+		RequiredEnv: []string{"HYPRFLOW_TEST_MISSING_SECRET"},
+	}
+
+	wf, err := eng.CreateWorkflow("guard-test", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, _ := eng.UpsertTask(store.Task{WfID: wf.ID, DisplayName: "Step 1", Kind: "worker", Adapter: "test_sleep"})
+	t2, _ := eng.UpsertTask(store.Task{WfID: wf.ID, DisplayName: "Step 2", Kind: "worker", Adapter: "test_sleep"})
+	tEnv, _ := eng.UpsertTask(store.Task{WfID: wf.ID, DisplayName: "Env Check", Kind: "worker", Adapter: "need_env"})
+	if err := eng.LinkTasks(wf.ID, t1.ID, t2.ID, "on_pass", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dispatching Step 2 before Step 1 is done must fail unless Force=true
+	if _, err := eng.DispatchTask(DispatchRequest{TaskID: t2.ID}); err == nil {
+		t.Fatal("expected error dispatching task with unmet on_pass upstream")
+	}
+	run2, err := eng.DispatchTask(DispatchRequest{TaskID: t2.ID, Force: true})
+	if err != nil {
+		t.Fatalf("expected Force=true dispatch to succeed, got %v", err)
+	}
+	if run2.Status != "running" {
+		t.Fatalf("expected running, got %s", run2.Status)
+	}
+	_ = eng.ControlTask(t2.ID, "cancel")
+
+	// Missing required_env must fail preflight before spawning
+	if _, err := eng.DispatchTask(DispatchRequest{TaskID: tEnv.ID}); err == nil {
+		t.Fatal("expected preflight error for missing required_env")
+	}
+}

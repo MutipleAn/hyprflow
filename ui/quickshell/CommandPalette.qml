@@ -9,20 +9,45 @@ Rectangle {
     z: 50
 
     property var bridge
-    property string mode: "workflows" // "workflows" | "hosts"
+    property string mode: "workflows" // "workflows" | "hosts" | "create_workdir"
     property int highlightIndex: 0
+    property string pendingWfName: ""
+    property bool userMovedSelection: false
 
     signal closed()
 
     function open(initialMode) {
         mode = initialMode || "workflows";
+        pendingWfName = "";
+        userMovedSelection = false;
         queryInput.text = "";
         highlightIndex = 0;
         if (bridge) {
             bridge.refreshWorkflows();
             bridge.refreshConnections();
+            bridge.measurePing();
         }
         visible = true;
+        queryInput.forceActiveFocus();
+    }
+
+    function enterCreateWorkdir(wfName) {
+        pendingWfName = wfName;
+        mode = "create_workdir";
+        userMovedSelection = false;
+        highlightIndex = 0;
+        queryInput.text = (bridge && bridge.defaultWorkdir) ? bridge.defaultWorkdir : "";
+        queryInput.forceActiveFocus();
+        queryInput.selectAll();
+    }
+
+    function backToWorkflows() {
+        var name = pendingWfName;
+        mode = "workflows";
+        pendingWfName = "";
+        userMovedSelection = false;
+        highlightIndex = 0;
+        queryInput.text = name;
         queryInput.forceActiveFocus();
     }
 
@@ -64,6 +89,50 @@ Rectangle {
             return out;
         }
 
+        if (mode === "create_workdir") {
+            var typed = (queryInput.text || "").trim();
+            var defDir = (bridge && bridge.defaultWorkdir) ? bridge.defaultWorkdir : "";
+            var hostName = (bridge && bridge.hostLabel) ? bridge.hostLabel : "LOCAL";
+            var seen = {};
+            var addDir = function(dir, title, subtitle, badge, badgeColor) {
+                if (!dir || seen[dir]) return;
+                seen[dir] = true;
+                out.push({
+                    kind: "pick_workdir",
+                    title: title,
+                    subtitle: subtitle,
+                    workdir: dir,
+                    badge: badge,
+                    badgeColor: badgeColor
+                });
+            };
+
+            if (typed.length > 0 && typed !== defDir) {
+                addDir(typed, typed, "Use typed directory on " + hostName, "CUSTOM", Theme.cyan);
+            }
+            if (defDir.length > 0) {
+                addDir(defDir, defDir, "Default workdir on " + hostName, "DEFAULT", Theme.green);
+            }
+            var hostWfs = (bridge && bridge.workflows) ? bridge.workflows : [];
+            for (var j = 0; j < hostWfs.length; j++) {
+                var wd = (hostWfs[j].workdir || "").trim();
+                if (wd.length > 0) {
+                    addDir(wd, wd, "Used by " + hostWfs[j].display_name + " on " + hostName, "RECENT", Theme.lavender);
+                }
+            }
+            if (out.length === 0) {
+                out.push({
+                    kind: "pick_workdir",
+                    title: "(Use " + hostName + " default directory)",
+                    subtitle: "Let remote daemon choose its configured default_workdir / cwd",
+                    workdir: "",
+                    badge: "DEFAULT",
+                    badgeColor: Theme.green
+                });
+            }
+            return out;
+        }
+
         var wfs = (bridge && bridge.workflows) ? bridge.workflows : [];
         for (var i = 0; i < wfs.length; i++) {
             var wf = wfs[i];
@@ -89,10 +158,12 @@ Rectangle {
 
         // Allow creating a new blank workflow right from Ctrl+K
         if (q.length > 0) {
+            var targetHost = (bridge && bridge.hostLabel) ? bridge.hostLabel : "LOCAL";
+            var defHint = (bridge && bridge.defaultWorkdir) ? (" · default: " + bridge.defaultWorkdir) : "";
             out.push({
                 kind: "create_wf",
                 title: "+ Create workflow \"" + queryInput.text.trim() + "\"",
-                subtitle: "Create a new blank workflow and summon Master Agent",
+                subtitle: "Choose workdir on " + targetHost + defHint,
                 newName: queryInput.text.trim(),
                 badge: "NEW",
                 badgeColor: Theme.lavender
@@ -105,12 +176,16 @@ Rectangle {
         if (!item || !bridge) return;
         if (item.kind === "workflow") {
             bridge.selectWorkflow(item.id);
+            close();
         } else if (item.kind === "create_wf") {
-            bridge.createWorkflow(item.newName, "");
+            enterCreateWorkdir(item.newName);
+        } else if (item.kind === "pick_workdir") {
+            bridge.createWorkflow(pendingWfName, item.workdir || "");
+            close();
         } else if (item.kind === "host") {
             bridge.switchHost(item.sock, item.label);
+            close();
         }
-        close();
     }
 
     MouseArea {
@@ -193,8 +268,10 @@ Rectangle {
                 Item { Layout.fillWidth: true }
 
                 Text {
-                    text: "Tab switch · Esc close"
-                    color: Theme.overlay1
+                    text: root.mode === "create_workdir"
+                          ? ("New \"" + root.pendingWfName + "\" · Esc back")
+                          : "Tab switch · Esc close"
+                    color: root.mode === "create_workdir" ? Theme.cyan : Theme.overlay1
                     font.family: Theme.monoFont
                     font.pixelSize: 10
                 }
@@ -227,31 +304,63 @@ Rectangle {
                         visible: !queryInput.text
                         text: root.mode === "workflows"
                               ? "Filter workflows or type new name to create..."
-                              : "Filter connected hosts..."
+                              : (root.mode === "create_workdir"
+                                 ? ("Workdir on " + ((bridge && bridge.hostLabel) ? bridge.hostLabel : "LOCAL") + " (leave empty for host default)...")
+                                 : "Filter connected hosts...")
                         color: Theme.overlay0
                         font.family: Theme.monoFont
                         font.pixelSize: 11
                     }
 
-                    onTextChanged: root.highlightIndex = 0
+                    onTextChanged: {
+                        root.highlightIndex = 0;
+                        root.userMovedSelection = false;
+                    }
 
                     Keys.onPressed: event => {
                         var items = root.filteredItems();
                         if (event.key === Qt.Key_Escape) {
-                            root.close();
+                            if (root.mode === "create_workdir") {
+                                root.backToWorkflows();
+                            } else {
+                                root.close();
+                            }
                             event.accepted = true;
                         } else if (event.key === Qt.Key_Tab) {
-                            root.mode = root.mode === "workflows" ? "hosts" : "workflows";
-                            root.highlightIndex = 0;
+                            if (root.mode === "create_workdir") {
+                                if (items.length > 0) {
+                                    root.highlightIndex = (root.highlightIndex + 1) % items.length;
+                                    root.userMovedSelection = true;
+                                    if (items[root.highlightIndex].workdir !== undefined) {
+                                        queryInput.text = items[root.highlightIndex].workdir;
+                                    }
+                                }
+                            } else {
+                                root.mode = root.mode === "workflows" ? "hosts" : "workflows";
+                                root.highlightIndex = 0;
+                            }
                             event.accepted = true;
                         } else if (event.key === Qt.Key_Down || (event.key === Qt.Key_N && (event.modifiers & Qt.ControlModifier))) {
-                            if (items.length > 0) root.highlightIndex = (root.highlightIndex + 1) % items.length;
+                            if (items.length > 0) {
+                                root.highlightIndex = (root.highlightIndex + 1) % items.length;
+                                root.userMovedSelection = true;
+                            }
                             event.accepted = true;
                         } else if (event.key === Qt.Key_Up || (event.key === Qt.Key_P && (event.modifiers & Qt.ControlModifier))) {
-                            if (items.length > 0) root.highlightIndex = (root.highlightIndex - 1 + items.length) % items.length;
+                            if (items.length > 0) {
+                                root.highlightIndex = (root.highlightIndex - 1 + items.length) % items.length;
+                                root.userMovedSelection = true;
+                            }
                             event.accepted = true;
                         } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                            if (items.length > 0 && root.highlightIndex < items.length) {
+                            if (root.mode === "create_workdir") {
+                                if (root.userMovedSelection && items.length > 0 && root.highlightIndex < items.length) {
+                                    root.activateItem(items[root.highlightIndex]);
+                                } else {
+                                    bridge.createWorkflow(root.pendingWfName, (queryInput.text || "").trim());
+                                    root.close();
+                                }
+                            } else if (items.length > 0 && root.highlightIndex < items.length) {
                                 root.activateItem(items[root.highlightIndex]);
                             }
                             event.accepted = true;

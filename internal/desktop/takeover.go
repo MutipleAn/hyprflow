@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"hyprflow/internal/ipc"
@@ -95,20 +96,74 @@ func ListConnections() ([]ConnectionMeta, error) {
 	return out, nil
 }
 
-// MeasureSockLatency pings flowd over control.sock (local or SSH -L) and returns RTT in milliseconds.
-func MeasureSockLatency(sockPath string) (int64, error) {
+var (
+	latencyClientsMu sync.Mutex
+	latencyClients   = map[string]*ipc.Client{}
+)
+
+func getLatencyClient(sockPath string) *ipc.Client {
+	latencyClientsMu.Lock()
+	defer latencyClientsMu.Unlock()
+	if c, ok := latencyClients[sockPath]; ok {
+		return c
+	}
+	c := ipc.NewClient(sockPath)
+	latencyClients[sockPath] = c
+	return c
+}
+
+func dropLatencyClient(sockPath string) {
+	latencyClientsMu.Lock()
+	c, ok := latencyClients[sockPath]
+	if ok {
+		delete(latencyClients, sockPath)
+	}
+	latencyClientsMu.Unlock()
+	if ok {
+		_ = c.Close()
+	}
+}
+
+// PingInfo holds the response from flowd's system.ping along with measured RTT.
+type PingInfo struct {
+	Host           string `json:"host"`
+	DefaultWorkdir string `json:"default_workdir,omitempty"`
+	LatencyMS      int64  `json:"latency_ms"`
+}
+
+// PingSockWithClient pings flowd using the caller's persistent RPC client and returns host info + RTT.
+func PingSockWithClient(client *ipc.Client) (PingInfo, error) {
 	start := time.Now()
 	var resp struct {
-		Host string `json:"host"`
+		Host           string `json:"host"`
+		DefaultWorkdir string `json:"default_workdir"`
 	}
-	if err := ipc.NewClient(sockPath).Call("system.ping", nil, &resp); err != nil {
-		return 0, err
+	if err := client.Call("system.ping", nil, &resp); err != nil {
+		return PingInfo{}, err
 	}
 	ms := time.Since(start).Milliseconds()
 	if ms < 1 {
 		ms = 1
 	}
-	return ms, nil
+	return PingInfo{
+		Host:           resp.Host,
+		DefaultWorkdir: resp.DefaultWorkdir,
+		LatencyMS:      ms,
+	}, nil
+}
+
+// MeasureSockLatency pings flowd over control.sock (local or SSH -L) reusing a persistent RPC client.
+func MeasureSockLatency(sockPath string) (int64, error) {
+	return MeasureSockLatencyWithClient(getLatencyClient(sockPath))
+}
+
+// MeasureSockLatencyWithClient pings flowd using the caller's persistent RPC client to avoid extra SSH handshakes.
+func MeasureSockLatencyWithClient(client *ipc.Client) (int64, error) {
+	info, err := PingSockWithClient(client)
+	if err != nil {
+		return 0, err
+	}
+	return info.LatencyMS, nil
 }
 
 // ResolveRemoteSock expands a leading "~/" on the remote SSH host into an absolute path.
@@ -152,6 +207,7 @@ func RunTakeoverTunnel(ctx context.Context, cfg TunnelConfig) error {
 		return err
 	}
 	defer func() {
+		dropLatencyClient(cfg.LocalSock)
 		RemoveConnectionMeta(cfg.Host)
 		_ = os.Remove(cfg.LocalSock)
 	}()
@@ -160,6 +216,7 @@ func RunTakeoverTunnel(ctx context.Context, cfg TunnelConfig) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		dropLatencyClient(cfg.LocalSock)
 		_ = os.Remove(cfg.LocalSock)
 
 		cmd := exec.CommandContext(ctx, "ssh", "-N",

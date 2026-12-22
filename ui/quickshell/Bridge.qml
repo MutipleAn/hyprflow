@@ -13,6 +13,7 @@ Item {
 
     property bool connected: false
     property int latencyMs: 0
+    property string defaultWorkdir: ""
     property string lastError: ""
 
     property var workflows: []
@@ -36,6 +37,8 @@ Item {
 
     property int _nextRpcId: 1
     property var _pendingCallbacks: ({})
+    property int _stateReqSeq: 0
+    property int _pollTick: 0
 
     signal toast(string level, string message)
 
@@ -93,9 +96,19 @@ Item {
         });
     }
 
+    function scheduleRefreshState() {
+        if (currentWfId !== "") {
+            stateRefreshTimer.restart();
+        }
+    }
+
     function refreshState(wfId) {
         if (!wfId) return;
+        var seq = ++_stateReqSeq;
         sendRPC("workflow.state", { wf_id: wfId, recent_events: 25 }, function(ok, res, err) {
+            if (seq !== _stateReqSeq || wfId !== currentWfId) {
+                return;
+            }
             if (!ok || !res) {
                 lastError = err || "failed to load workflow state";
                 return;
@@ -138,6 +151,9 @@ Item {
             if (ok && res) {
                 connected = true;
                 latencyMs = res.latency_ms || 1;
+                if (res.default_workdir !== undefined) {
+                    defaultWorkdir = res.default_workdir || "";
+                }
             }
         });
     }
@@ -153,6 +169,7 @@ Item {
         sockPath = newSock || "";
         hostLabel = newLabel || "LOCAL";
         currentWfId = "";
+        defaultWorkdir = "";
         _applyEmptyState();
         connected = false;
         bridgeProc.running = false;
@@ -330,13 +347,18 @@ Item {
             return;
         }
 
+        if (msg.type === "resync") {
+            refreshAll();
+            return;
+        }
+
         if (msg.type === "event" && msg.data) {
             var ev = msg.data;
             if (ev.wf_id === currentWfId) {
                 var nextEvs = events.slice(-39);
                 nextEvs.push(ev);
                 events = nextEvs;
-                refreshState(currentWfId);
+                scheduleRefreshState();
             }
             if (ev.event_type === "workflow.created" || ev.event_type === "rename" || ev.event_type === "workflow.done") {
                 refreshWorkflows();
@@ -393,14 +415,29 @@ Item {
     }
 
     Timer {
+        id: stateRefreshTimer
+        interval: 120
+        repeat: false
+        onTriggered: {
+            if (root.currentWfId !== "") {
+                root.refreshState(root.currentWfId);
+            }
+        }
+    }
+
+    Timer {
         id: pollTimer
         interval: 5000
         repeat: true
         running: true
         onTriggered: {
             if (bridgeProc.running) {
+                root._pollTick++;
                 root.refreshViews();
                 root.measurePing();
+                if (root.currentWfId !== "" && (root._pollTick % 2) === 0) {
+                    root.refreshState(root.currentWfId);
+                }
             }
         }
     }
