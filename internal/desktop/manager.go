@@ -522,7 +522,7 @@ func (m *Manager) Watch(ctx context.Context) error {
 
 	// 2. flowd event bus watcher (with auto-reconnect for SSH tunnels)
 	go func() {
-		var lastSeq int64
+		var lastSeq int64 = -1
 		for {
 			if ctx.Err() != nil {
 				errCh <- ctx.Err()
@@ -625,7 +625,11 @@ func (m *Manager) handleFlowEvent(ev store.Event) {
 		if err := m.cfg.FlowClient.Call("task.get", map[string]any{"task_id": ev.TaskID}, &detail); err != nil {
 			return
 		}
-		m.applyTaskStateUpdate(detail.Workflow, detail.Task, ev.EventType)
+		var statusPayload struct {
+			Status string `json:"status"`
+		}
+		_ = json.Unmarshal(ev.PayloadJSON, &statusPayload)
+		m.applyTaskStateUpdate(detail.Workflow, detail.Task, ev.EventType, statusPayload.Status)
 	}
 }
 
@@ -655,7 +659,7 @@ func (m *Manager) applyRename(targetType, targetID, newName string) {
 	}
 }
 
-func (m *Manager) applyTaskStateUpdate(wf store.Workflow, tk store.Task, eventType string) {
+func (m *Manager) applyTaskStateUpdate(wf store.Workflow, tk store.Task, eventType, eventStatus string) {
 	m.mu.Lock()
 	rec, isOpen := m.byTask[tk.ID]
 	var addr string
@@ -679,11 +683,11 @@ func (m *Manager) applyTaskStateUpdate(wf store.Workflow, tk store.Task, eventTy
 
 	if m.cfg.EnableNotify {
 		switch {
-		case eventType == "gate.hit" || tk.Status == "gate_pending" || tk.Status == "waiting_input":
+		case eventType == "gate.hit" && (tk.Status == "gate_pending" || tk.Status == "waiting_input"):
 			msg := fmt.Sprintf("[GATE] %s / %s awaiting approval", wf.DisplayName, tk.DisplayName)
 			m.sendNotification(0, ColorAmber, msg)
-		case tk.Status == "failed" || tk.Status == "blocked":
-			msg := fmt.Sprintf("[FAILED] %s / %s (%s)", wf.DisplayName, tk.DisplayName, tk.Status)
+		case eventType == "task.status" && (eventStatus == "failed" || eventStatus == "blocked"):
+			msg := fmt.Sprintf("[FAILED] %s / %s (%s)", wf.DisplayName, tk.DisplayName, eventStatus)
 			m.sendNotification(3, ColorRed, msg)
 		}
 	}
