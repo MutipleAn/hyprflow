@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type SSHTransport struct {
@@ -192,6 +193,18 @@ func (s *SSHTransport) SendInput(host, sessionID, text string) error {
 		return fmt.Errorf("ssh send: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func (s *SSHTransport) SendLine(host, sessionID, line string) error {
+	clean := strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(line))
+	if clean == "" {
+		return nil
+	}
+	return s.SendInput(host, sessionID, clean+"\r")
+}
+
+func (s *SSHTransport) IdleDuration(_, _ string) (time.Duration, bool) {
+	return 0, false
 }
 
 func (s *SSHTransport) Tail(host, sessionID string, lines int) (string, error) {

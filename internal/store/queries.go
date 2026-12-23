@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -34,6 +35,7 @@ type Task struct {
 	ExpectedArtifacts []string `json:"expected_artifacts"`
 	Instruction       string   `json:"instruction"`
 	TimeoutSec        int      `json:"timeout_sec"`
+	NotifyMaster      bool     `json:"notify_master,omitempty"`
 	Status            string   `json:"status"`
 	CurrentRunID      string   `json:"current_run_id"`
 	CreatedAt         int64    `json:"created_at"`
@@ -101,6 +103,18 @@ type Event struct {
 	EventType   string          `json:"event_type"`
 	PayloadJSON json.RawMessage `json:"payload"`
 	CreatedAt   int64           `json:"created_at"`
+}
+
+type MasterNotification struct {
+	ID            int64    `json:"id"`
+	WfID          string   `json:"wf_id"`
+	TaskID        string   `json:"task_id,omitempty"`
+	EventType     string   `json:"event_type"`
+	Summary       string   `json:"summary"`
+	ArtifactPaths []string `json:"artifact_paths,omitempty"`
+	Status        string   `json:"status"` // pending | delivered | acked
+	CreatedAt     int64    `json:"created_at"`
+	DeliveredAt   *int64   `json:"delivered_at,omitempty"`
 }
 
 func nowUnix() int64 { return time.Now().Unix() }
@@ -203,8 +217,8 @@ func (s *Store) UpsertTask(t Task) error {
 	_, err := s.db.Exec(
 		`INSERT INTO tasks (
 			id, wf_id, display_name, kind, adapter, host, workdir, context_mode, session_id,
-			locks_json, expected_artifacts_json, instruction_template, timeout_sec, status, current_run_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			locks_json, expected_artifacts_json, instruction_template, timeout_sec, notify_master, status, current_run_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			display_name = excluded.display_name,
 			kind = excluded.kind,
@@ -216,9 +230,10 @@ func (s *Store) UpsertTask(t Task) error {
 			expected_artifacts_json = excluded.expected_artifacts_json,
 			instruction_template = excluded.instruction_template,
 			timeout_sec = excluded.timeout_sec,
+			notify_master = excluded.notify_master,
 			updated_at = excluded.updated_at`,
 		t.ID, t.WfID, t.DisplayName, t.Kind, t.Adapter, t.Host, t.Workdir, t.ContextMode, t.SessionID,
-		string(locksJSON), string(expJSON), t.Instruction, t.TimeoutSec, t.Status, t.CurrentRunID, t.CreatedAt, t.UpdatedAt,
+		string(locksJSON), string(expJSON), t.Instruction, t.TimeoutSec, boolToInt(t.NotifyMaster), t.Status, t.CurrentRunID, t.CreatedAt, t.UpdatedAt,
 	)
 	return err
 }
@@ -226,14 +241,16 @@ func (s *Store) UpsertTask(t Task) error {
 func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	var t Task
 	var locksStr, expStr string
+	var nm int
 	err := row.Scan(
 		&t.ID, &t.WfID, &t.DisplayName, &t.Kind, &t.Adapter, &t.Host, &t.Workdir,
 		&t.ContextMode, &t.SessionID, &locksStr, &expStr, &t.Instruction,
-		&t.TimeoutSec, &t.Status, &t.CurrentRunID, &t.CreatedAt, &t.UpdatedAt,
+		&t.TimeoutSec, &nm, &t.Status, &t.CurrentRunID, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		return t, err
 	}
+	t.NotifyMaster = nm != 0
 	_ = json.Unmarshal([]byte(locksStr), &t.Locks)
 	_ = json.Unmarshal([]byte(expStr), &t.ExpectedArtifacts)
 	if t.Locks == nil {
@@ -246,7 +263,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 }
 
 const taskCols = `id, wf_id, display_name, kind, adapter, host, workdir, context_mode, session_id,
-	locks_json, expected_artifacts_json, instruction_template, timeout_sec, status, current_run_id, created_at, updated_at`
+	locks_json, expected_artifacts_json, instruction_template, timeout_sec, notify_master, status, current_run_id, created_at, updated_at`
 
 func (s *Store) GetTask(id string) (Task, error) {
 	t, err := scanTask(s.db.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE id = ?`, id))
@@ -340,6 +357,28 @@ func (s *Store) UpsertEdge(e TaskEdge) error {
 		e.WfID, e.FromTaskID, e.ToTaskID, e.Condition, e.MaxLoops, e.LoopCount,
 	)
 	return err
+}
+
+func (s *Store) DeleteEdge(wfID, fromID, toID, condition string) (int64, error) {
+	var (
+		res sql.Result
+		err error
+	)
+	if condition == "" {
+		res, err = s.db.Exec(
+			`DELETE FROM task_edges WHERE wf_id = ? AND from_task_id = ? AND to_task_id = ?`,
+			wfID, fromID, toID,
+		)
+	} else {
+		res, err = s.db.Exec(
+			`DELETE FROM task_edges WHERE wf_id = ? AND from_task_id = ? AND to_task_id = ? AND condition = ?`,
+			wfID, fromID, toID, condition,
+		)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *Store) ListEdgesByWorkflow(wfID string) ([]TaskEdge, error) {
@@ -702,6 +741,115 @@ func (s *Store) ListRecentEvents(wfID string, limit int) ([]Event, error) {
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// --- Master Inbox Notifications ---
+
+func (s *Store) EnqueueMasterNotification(n MasterNotification) (MasterNotification, error) {
+	if n.CreatedAt == 0 {
+		n.CreatedAt = nowUnix()
+	}
+	if n.Status == "" {
+		n.Status = "pending"
+	}
+	artJSON, _ := json.Marshal(nonNilSlice(n.ArtifactPaths))
+	res, err := s.db.Exec(
+		`INSERT INTO master_inbox (wf_id, task_id, event_type, summary, artifact_paths_json, status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		n.WfID, n.TaskID, n.EventType, n.Summary, string(artJSON), n.Status, n.CreatedAt,
+	)
+	if err != nil {
+		return MasterNotification{}, err
+	}
+	n.ID, _ = res.LastInsertId()
+	return n, nil
+}
+
+func scanMasterNotification(row interface{ Scan(...any) error }) (MasterNotification, error) {
+	var n MasterNotification
+	var artStr string
+	var del sql.NullInt64
+	err := row.Scan(&n.ID, &n.WfID, &n.TaskID, &n.EventType, &n.Summary, &artStr, &n.Status, &n.CreatedAt, &del)
+	if err != nil {
+		return n, err
+	}
+	_ = json.Unmarshal([]byte(artStr), &n.ArtifactPaths)
+	if del.Valid {
+		v := del.Int64
+		n.DeliveredAt = &v
+	}
+	return n, nil
+}
+
+func (s *Store) ListUnreadMasterNotifications(wfID string) ([]MasterNotification, error) {
+	rows, err := s.db.Query(
+		`SELECT id, wf_id, task_id, event_type, summary, artifact_paths_json, status, created_at, delivered_at
+		 FROM master_inbox WHERE wf_id = ? AND status IN ('pending', 'delivered') ORDER BY id ASC`,
+		wfID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MasterNotification
+	for rows.Next() {
+		n, err := scanMasterNotification(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListPendingMasterNotifications() ([]MasterNotification, error) {
+	rows, err := s.db.Query(
+		`SELECT id, wf_id, task_id, event_type, summary, artifact_paths_json, status, created_at, delivered_at
+		 FROM master_inbox WHERE status = 'pending' ORDER BY wf_id ASC, id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MasterNotification
+	for rows.Next() {
+		n, err := scanMasterNotification(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MarkMasterNotificationsDelivered(ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, nowUnix())
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	query := fmt.Sprintf(
+		`UPDATE master_inbox SET status = 'delivered', delivered_at = ? WHERE status = 'pending' AND id IN (%s)`,
+		strings.Join(placeholders, ","),
+	)
+	_, err := s.db.Exec(query, args...)
+	return err
+}
+
+func (s *Store) AckMasterNotifications(wfID string) (int64, error) {
+	res, err := s.db.Exec(
+		`UPDATE master_inbox SET status = 'acked' WHERE wf_id = ? AND status IN ('pending', 'delivered')`,
+		wfID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func nonNilSlice(s []string) []string {

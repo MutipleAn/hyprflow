@@ -26,6 +26,7 @@ type TemplateNodeSpec struct {
 	ExpectedArtifacts []string `yaml:"expected_artifacts"`
 	Instruction       string   `yaml:"instruction"`
 	TimeoutSec        int      `yaml:"timeout_sec"`
+	NotifyMaster      bool     `yaml:"notify_master"`
 }
 
 type TemplateEdgeSpec struct {
@@ -82,6 +83,7 @@ func (e *Engine) LoadTemplate(yamlBytes []byte, workdir, displayNameOverride str
 			ExpectedArtifacts: n.ExpectedArtifacts,
 			Instruction:       n.Instruction,
 			TimeoutSec:        n.TimeoutSec,
+			NotifyMaster:      n.NotifyMaster,
 		})
 		if err != nil {
 			return store.Workflow{}, err

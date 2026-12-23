@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 )
 
 type SpawnSpec struct {
@@ -22,6 +23,8 @@ type Transport interface {
 	Spawn(spec SpawnSpec) error
 	Attach(host, sessionID, clientID string, rw io.ReadWriter, rows, cols uint16) error
 	SendInput(host, sessionID, text string) error
+	SendLine(host, sessionID, line string) error
+	IdleDuration(host, sessionID string) (time.Duration, bool)
 	Tail(host, sessionID string, lines int) (string, error)
 	Kill(host, sessionID string) error
 	SyncInputs(host string, localPaths []string, remoteDir string) error
@@ -72,6 +75,22 @@ func (m *Manager) SendInput(host, sessionID, text string) error {
 		return err
 	}
 	return t.SendInput(target, sessionID, text)
+}
+
+func (m *Manager) SendLine(host, sessionID, line string) error {
+	t, target, err := m.pick(host)
+	if err != nil {
+		return err
+	}
+	return t.SendLine(target, sessionID, line)
+}
+
+func (m *Manager) IdleDuration(host, sessionID string) (time.Duration, bool) {
+	t, target, err := m.pick(host)
+	if err != nil {
+		return 0, false
+	}
+	return t.IdleDuration(target, sessionID)
 }
 
 func (m *Manager) Tail(host, sessionID string, lines int) (string, error) {

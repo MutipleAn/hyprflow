@@ -84,7 +84,7 @@ func printUsage() {
 Core Daemon & Orchestration (M1):
   flow daemon    [--sock <path>] [--state-dir <dir>] [--adapters <file>]
   flow wf        <new|list|state|load|rename> [flags]
-  flow task      <add|link|delete|dispatch|gate|control|send|tail|rename> [flags]
+  flow task      <add|link|unlink|delete|dispatch|gate|control|send|tail|rename> [flags]
   flow attach    [--sock <path>] [--master <wf_id> [--adapter <name>] | <task_id>]
   flow mcp       --role <master|worker> [--wf <wf_id>] [--run <run_id> --token <tok>] [--sock <path>]
   flow report    --run <run_id> --token <tok> --status <done|need_human|blocked|failed|progress> [--verdict pass|reject] [--summary ...] [--artifact role=path]
@@ -149,6 +149,7 @@ func cmdDaemon(args []string) {
 		CallbackSock: *cbSock,
 		StateDir:     *stateDir,
 	})
+	defer eng.Close()
 
 	srv := ipc.NewServer(eng, *sockPath, *cbSock)
 	if err := srv.Start(); err != nil {
@@ -438,12 +439,17 @@ func cmdWorkflow(args []string) {
 		fs := flag.NewFlagSet("wf state", flag.ExitOnError)
 		sock := fs.String("sock", ipc.DefaultControlSock(), "control socket")
 		events := fs.Int("events", 15, "recent events count")
+		ack := fs.Bool("ack", false, "acknowledge unread master notifications after reading")
 		_ = fs.Parse(rest)
 		if fs.NArg() < 1 {
-			fatal(fmt.Errorf("usage: flow wf state <wf_id>"))
+			fatal(fmt.Errorf("usage: flow wf state [--ack] <wf_id>"))
 		}
 		var st engine.WorkflowState
-		if err := ipc.NewClient(*sock).Call("workflow.state", map[string]any{"wf_id": fs.Arg(0), "recent_events": *events}, &st); err != nil {
+		if err := ipc.NewClient(*sock).Call("workflow.state", map[string]any{
+			"wf_id":             fs.Arg(0),
+			"recent_events":     *events,
+			"ack_notifications": *ack,
+		}, &st); err != nil {
 			fatal(err)
 		}
 		printJSON(st)
@@ -508,6 +514,7 @@ func cmdTask(args []string) {
 		host := fs.String("host", "local", "local or ssh://<host>")
 		ctxMode := fs.String("context", "fresh", "fresh|resume")
 		locks := fs.String("locks", "", "comma-separated mutex lock keys")
+		notifyMaster := fs.Bool("notify-master", false, "notify Master inbox when this task completes")
 		instr := fs.String("instruction", "", "task instruction")
 		_ = fs.Parse(rest)
 		var lockList []string
@@ -520,14 +527,15 @@ func cmdTask(args []string) {
 		}
 		var tk store.Task
 		err := ipc.NewClient(*sock).Call("task.upsert", store.Task{
-			WfID:        *wfID,
-			DisplayName: *name,
-			Kind:        *kind,
-			Adapter:     *ad,
-			Host:        *host,
-			ContextMode: *ctxMode,
-			Locks:       lockList,
-			Instruction: *instr,
+			WfID:         *wfID,
+			DisplayName:  *name,
+			Kind:         *kind,
+			Adapter:      *ad,
+			Host:         *host,
+			ContextMode:  *ctxMode,
+			Locks:        lockList,
+			NotifyMaster: *notifyMaster,
+			Instruction:  *instr,
 		}, &tk)
 		if err != nil {
 			fatal(err)
@@ -545,6 +553,22 @@ func cmdTask(args []string) {
 		_ = fs.Parse(rest)
 		err := ipc.NewClient(*sock).Call("task.link", map[string]any{
 			"wf_id": *wfID, "from_task_id": *fromID, "to_task_id": *toID, "condition": *cond, "max_loops": *maxLoops,
+		}, nil)
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Println("ok")
+
+	case "unlink":
+		fs := flag.NewFlagSet("task unlink", flag.ExitOnError)
+		sock := fs.String("sock", ipc.DefaultControlSock(), "control socket")
+		wfID := fs.String("wf", "", "workflow id")
+		fromID := fs.String("from", "", "from task id")
+		toID := fs.String("to", "", "to task id")
+		cond := fs.String("cond", "", "optional condition filter: on_pass|on_reject|always")
+		_ = fs.Parse(rest)
+		err := ipc.NewClient(*sock).Call("task.unlink", map[string]any{
+			"wf_id": *wfID, "from_task_id": *fromID, "to_task_id": *toID, "condition": *cond,
 		}, nil)
 		if err != nil {
 			fatal(err)

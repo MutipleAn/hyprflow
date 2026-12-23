@@ -31,7 +31,7 @@ func newTestEngine(t *testing.T) *Engine {
 
 	broker := ptybroker.NewBroker()
 	tm := transport.NewManager(transport.NewLocalTransport(broker), transport.NewSSHTransport(filepath.Join(dir, "ssh")))
-	return New(Config{
+	eng := New(Config{
 		Store:        st,
 		Transport:    tm,
 		Adapters:     cfg,
@@ -39,6 +39,8 @@ func newTestEngine(t *testing.T) *Engine {
 		CallbackSock: filepath.Join(dir, "callback.sock"),
 		StateDir:     dir,
 	})
+	t.Cleanup(eng.Close)
+	return eng
 }
 
 func TestLoopCircuitBreakerAndFencing(t *testing.T) {
@@ -185,5 +187,42 @@ func TestDispatchBlocksUnmetUpstreamsAndMissingEnv(t *testing.T) {
 	// Missing required_env must fail preflight before spawning
 	if _, err := eng.DispatchTask(DispatchRequest{TaskID: tEnv.ID}); err == nil {
 		t.Fatal("expected preflight error for missing required_env")
+	}
+}
+
+func TestUnlinkTasks(t *testing.T) {
+	eng := newTestEngine(t)
+	wf, err := eng.CreateWorkflow("unlink-test", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := eng.UpsertTask(store.Task{WfID: wf.ID, DisplayName: "A", Kind: "worker", Adapter: "test_sleep"})
+	b, _ := eng.UpsertTask(store.Task{WfID: wf.ID, DisplayName: "B", Kind: "worker", Adapter: "test_sleep"})
+
+	if err := eng.LinkTasks(wf.ID, a.ID, b.ID, "on_pass", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.LinkTasks(wf.ID, b.ID, a.ID, "on_reject", 2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unlink specific condition
+	if err := eng.UnlinkTasks(wf.ID, a.ID, b.ID, "on_pass"); err != nil {
+		t.Fatalf("expected unlink on_pass to succeed, got %v", err)
+	}
+	// Unlinking again must report not found
+	if err := eng.UnlinkTasks(wf.ID, a.ID, b.ID, "on_pass"); err == nil {
+		t.Fatal("expected error unlinking already-deleted edge")
+	}
+	// Wildcard unlink (empty condition) removes remaining on_reject edge
+	if err := eng.UnlinkTasks(wf.ID, b.ID, a.ID, ""); err != nil {
+		t.Fatalf("expected wildcard unlink to succeed, got %v", err)
+	}
+	edges, err := eng.cfg.Store.ListEdgesByWorkflow(wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edges) != 0 {
+		t.Fatalf("expected 0 edges remaining, got %d", len(edges))
 	}
 }

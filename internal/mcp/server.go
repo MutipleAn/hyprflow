@@ -209,15 +209,17 @@ func (s *Server) callMasterTool(name string, args json.RawMessage) (string, bool
 	switch name {
 	case "flow_get_state":
 		var a struct {
-			IncludeRecentEvents int `json:"include_recent_events"`
+			IncludeRecentEvents int  `json:"include_recent_events"`
+			AckNotifications    bool `json:"ack_notifications"`
 		}
 		_ = json.Unmarshal(args, &a)
 		if a.IncludeRecentEvents <= 0 {
 			a.IncludeRecentEvents = 15
 		}
 		err = s.client.Call("workflow.state", map[string]any{
-			"wf_id":         s.cfg.WfID,
-			"recent_events": a.IncludeRecentEvents,
+			"wf_id":             s.cfg.WfID,
+			"recent_events":     a.IncludeRecentEvents,
+			"ack_notifications": a.AckNotifications,
 		}, &rawResult)
 
 	case "flow_read_artifact":
@@ -262,6 +264,15 @@ func (s *Server) callMasterTool(name string, args json.RawMessage) (string, bool
 		}
 		a["wf_id"] = s.cfg.WfID
 		err = s.client.Call("task.link", a, &rawResult)
+
+	case "flow_unlink_tasks":
+		var a map[string]any
+		_ = json.Unmarshal(args, &a)
+		if a == nil {
+			a = map[string]any{}
+		}
+		a["wf_id"] = s.cfg.WfID
+		err = s.client.Call("task.unlink", a, &rawResult)
 
 	case "flow_delete_task":
 		var a map[string]any
@@ -366,9 +377,10 @@ func masterTools() []toolDef {
 	return []toolDef{
 		{
 			Name:        "flow_get_state",
-			Description: "Retrieve full snapshot of current workflow (tasks, DAG edges, gates, artifact index, active decisions, locks). Call this immediately after /clear to recover context cleanly.",
+			Description: "Retrieve full snapshot of current workflow (tasks, DAG edges, gates, artifact index, active decisions, locks, unread_notifications). Set ack_notifications=true when consuming [flowd 通知].",
 			InputSchema: objSchema(map[string]any{
 				"include_recent_events": map[string]any{"type": "integer", "description": "Number of recent events (default 15)"},
+				"ack_notifications":     map[string]any{"type": "boolean", "description": "Mark current unread_notifications as acknowledged after reading"},
 			}, nil),
 		},
 		{
@@ -398,7 +410,7 @@ func masterTools() []toolDef {
 		},
 		{
 			Name:        "flow_upsert_task",
-			Description: "Create or update a task node in the current workflow.",
+			Description: "Create or update a task node in the current workflow. Note: kind='gate' is a passive human-approval pause point (runs NO agent; put a worker before gate for summarization/writing).",
 			InputSchema: objSchema(map[string]any{
 				"task_id":            map[string]any{"type": "string", "description": "Omit to create new task"},
 				"display_name":       map[string]any{"type": "string"},
@@ -408,6 +420,7 @@ func masterTools() []toolDef {
 				"context_mode":       map[string]any{"type": "string", "enum": []string{"fresh", "resume"}},
 				"locks":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"expected_artifacts": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"notify_master":      map[string]any{"type": "boolean", "description": "Enqueue a Master inbox notification when this task completes (leaf branches notify automatically)"},
 				"workdir":            map[string]any{"type": "string"},
 				"instruction":        map[string]any{"type": "string"},
 			}, []string{"display_name", "kind"}),
@@ -420,6 +433,15 @@ func masterTools() []toolDef {
 				"to_task_id":   map[string]any{"type": "string"},
 				"condition":    map[string]any{"type": "string", "enum": []string{"on_pass", "on_reject", "always"}},
 				"max_loops":    map[string]any{"type": "integer", "description": "Required (>0) for any cycle back-edge"},
+			}, []string{"from_task_id", "to_task_id"}),
+		},
+		{
+			Name:        "flow_unlink_tasks",
+			Description: "Remove an existing edge between two tasks (omit condition to remove all edges between them).",
+			InputSchema: objSchema(map[string]any{
+				"from_task_id": map[string]any{"type": "string"},
+				"to_task_id":   map[string]any{"type": "string"},
+				"condition":    map[string]any{"type": "string", "enum": []string{"on_pass", "on_reject", "always"}},
 			}, []string{"from_task_id", "to_task_id"}),
 		},
 		{

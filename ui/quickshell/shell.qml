@@ -208,6 +208,23 @@ ShellRoot {
                     bridge.jumpGate();
                     event.accepted = true;
                     break;
+                case Qt.Key_F:
+                    dagCanvas.toggleFit();
+                    event.accepted = true;
+                    break;
+                case Qt.Key_Plus:
+                case Qt.Key_Equal:
+                    dagCanvas.zoomBy(0.1);
+                    event.accepted = true;
+                    break;
+                case Qt.Key_Minus:
+                    dagCanvas.zoomBy(-0.1);
+                    event.accepted = true;
+                    break;
+                case Qt.Key_0:
+                    dagCanvas.resetZoom();
+                    event.accepted = true;
+                    break;
                 }
             }
 
@@ -305,7 +322,7 @@ ShellRoot {
                         anchors.rightMargin: 12
                         visible: radarWindow.renameTargetType === ""
                         elide: Text.ElideRight
-                        text: ": j/k/h/l select · Enter attach · c master · a/x gate · d run · r/R rename · Ctrl+K wf · Ctrl+H host"
+                        text: ": j/k/h/l select · Enter attach · c master · a/x gate · d run · f fit · +/- zoom · r/R rename · Ctrl+K wf"
                         color: Theme.overlay1
                         font.family: Theme.monoFont
                         font.pixelSize: 10

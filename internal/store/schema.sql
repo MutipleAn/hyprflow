@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     expected_artifacts_json TEXT NOT NULL DEFAULT '[]',
     instruction_template    TEXT NOT NULL DEFAULT '',
     timeout_sec             INTEGER NOT NULL DEFAULT 1800,
+    notify_master           INTEGER NOT NULL DEFAULT 0,
     status                  TEXT NOT NULL DEFAULT 'pending',
     current_run_id          TEXT NOT NULL DEFAULT '',
     created_at              INTEGER NOT NULL,
@@ -97,3 +98,16 @@ CREATE TABLE IF NOT EXISTS events (
     created_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_wf_seq ON events(wf_id, seq);
+
+CREATE TABLE IF NOT EXISTS master_inbox (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    wf_id               TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    task_id             TEXT NOT NULL DEFAULT '',
+    event_type          TEXT NOT NULL,
+    summary             TEXT NOT NULL,
+    artifact_paths_json TEXT NOT NULL DEFAULT '[]',
+    status              TEXT NOT NULL DEFAULT 'pending',
+    created_at          INTEGER NOT NULL,
+    delivered_at        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_master_inbox_wf_status ON master_inbox(wf_id, status, id);

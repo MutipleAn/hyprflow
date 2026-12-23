@@ -21,23 +21,26 @@ import (
 )
 
 type Config struct {
-	Store        *store.Store
-	Transport    *transport.Manager
-	Adapters     *adapter.Config
-	ControlSock  string
-	CallbackSock string
-	FlowBin      string
-	StateDir     string
+	Store            *store.Store
+	Transport        *transport.Manager
+	Adapters         *adapter.Config
+	ControlSock      string
+	CallbackSock     string
+	FlowBin          string
+	StateDir         string
+	MasterNotifyIdle time.Duration // PTY idle threshold before auto-delivering inbox notices (default 4s)
+	MasterNotifyTick time.Duration // background inbox delivery poll interval (default 2s)
 }
 
 type WorkflowState struct {
-	Workflow  store.Workflow       `json:"workflow"`
-	Tasks     []store.Task         `json:"tasks"`
-	Edges     []store.TaskEdge     `json:"edges"`
-	Artifacts []store.Artifact     `json:"artifacts"`
-	Decisions []store.Decision     `json:"decisions"`
-	Locks     []store.ResourceLock `json:"locks"`
-	Events    []store.Event        `json:"recent_events,omitempty"`
+	Workflow            store.Workflow             `json:"workflow"`
+	Tasks               []store.Task               `json:"tasks"`
+	Edges               []store.TaskEdge           `json:"edges"`
+	Artifacts           []store.Artifact           `json:"artifacts"`
+	Decisions           []store.Decision           `json:"decisions"`
+	Locks               []store.ResourceLock       `json:"locks"`
+	UnreadNotifications []store.MasterNotification `json:"unread_notifications,omitempty"`
+	Events              []store.Event              `json:"recent_events,omitempty"`
 }
 
 type DispatchRequest struct {
@@ -51,11 +54,16 @@ type DispatchRequest struct {
 type Engine struct {
 	cfg Config
 
-	mu             sync.Mutex
-	pendingQueued  map[string]DispatchRequest // task_id -> queued dispatch waiting for mutex lock
-	activeRunMeta  map[string]activeRun       // run_id -> live metadata
-	subMu          sync.RWMutex
-	subscribers    map[chan store.Event]struct{}
+	mu               sync.Mutex
+	pendingQueued    map[string]DispatchRequest // task_id -> queued dispatch waiting for mutex lock
+	activeRunMeta    map[string]activeRun       // run_id -> live metadata
+	subMu            sync.RWMutex
+	subscribers      map[chan store.Event]struct{}
+	notifyMu         sync.Mutex
+	masterNotifyIdle time.Duration
+	masterNotifyTick time.Duration
+	stopNotify       chan struct{}
+	closeOnce        sync.Once
 }
 
 type activeRun struct {
@@ -76,12 +84,32 @@ func New(cfg Config) *Engine {
 			cfg.FlowBin = "flow"
 		}
 	}
-	return &Engine{
-		cfg:           cfg,
-		pendingQueued: make(map[string]DispatchRequest),
-		activeRunMeta: make(map[string]activeRun),
-		subscribers:   make(map[chan store.Event]struct{}),
+	idleThreshold := cfg.MasterNotifyIdle
+	if idleThreshold <= 0 {
+		idleThreshold = 4 * time.Second
 	}
+	tickInterval := cfg.MasterNotifyTick
+	if tickInterval <= 0 {
+		tickInterval = 2 * time.Second
+	}
+	eng := &Engine{
+		cfg:              cfg,
+		pendingQueued:    make(map[string]DispatchRequest),
+		activeRunMeta:    make(map[string]activeRun),
+		subscribers:      make(map[chan store.Event]struct{}),
+		masterNotifyIdle: idleThreshold,
+		masterNotifyTick: tickInterval,
+		stopNotify:       make(chan struct{}),
+	}
+	go eng.masterNotifyLoop()
+	return eng
+}
+
+// Close stops background engine loops (such as master inbox delivery).
+func (e *Engine) Close() {
+	e.closeOnce.Do(func() {
+		close(e.stopNotify)
+	})
 }
 
 func (e *Engine) wfDataDir(wfID string) string {
@@ -169,6 +197,10 @@ func (e *Engine) RenameWorkflow(wfID, displayName string) error {
 }
 
 func (e *Engine) GetWorkflowState(wfID string, recentEvents int) (WorkflowState, error) {
+	return e.GetWorkflowStateWithOptions(wfID, recentEvents, false)
+}
+
+func (e *Engine) GetWorkflowStateWithOptions(wfID string, recentEvents int, ackNotifications bool) (WorkflowState, error) {
 	wf, err := e.cfg.Store.GetWorkflow(wfID)
 	if err != nil {
 		return WorkflowState{}, err
@@ -193,19 +225,28 @@ func (e *Engine) GetWorkflowState(wfID string, recentEvents int) (WorkflowState,
 	if err != nil {
 		return WorkflowState{}, err
 	}
+	unread, _ := e.cfg.Store.ListUnreadMasterNotifications(wfID)
+	if ackNotifications && len(unread) > 0 {
+		_, _ = e.cfg.Store.AckMasterNotifications(wfID)
+	}
 	var evs []store.Event
 	if recentEvents > 0 {
 		evs, _ = e.cfg.Store.ListRecentEvents(wfID, recentEvents)
 	}
 	return WorkflowState{
-		Workflow:  wf,
-		Tasks:     tasks,
-		Edges:     edges,
-		Artifacts: arts,
-		Decisions: decs,
-		Locks:     locks,
-		Events:    evs,
+		Workflow:            wf,
+		Tasks:               tasks,
+		Edges:               edges,
+		Artifacts:           arts,
+		Decisions:           decs,
+		Locks:               locks,
+		UnreadNotifications: unread,
+		Events:              evs,
 	}, nil
+}
+
+func (e *Engine) AckMasterNotifications(wfID string) (int64, error) {
+	return e.cfg.Store.AckMasterNotifications(wfID)
 }
 
 // --- Tasks & Edges ---
@@ -286,6 +327,26 @@ func (e *Engine) LinkTasks(wfID, fromID, toID, condition string, maxLoops int) e
 	return nil
 }
 
+func (e *Engine) UnlinkTasks(wfID, fromID, toID, condition string) error {
+	if wfID == "" || fromID == "" || toID == "" {
+		return errors.New("wf_id, from_task_id, and to_task_id are required")
+	}
+	if condition != "" && condition != "on_pass" && condition != "on_reject" && condition != "always" {
+		return fmt.Errorf("invalid edge condition %q", condition)
+	}
+	deleted, err := e.cfg.Store.DeleteEdge(wfID, fromID, toID, condition)
+	if err != nil {
+		return err
+	}
+	if deleted == 0 {
+		return errors.New("edge not found")
+	}
+	e.emit(wfID, fromID, "edge.unlinked", map[string]any{
+		"from": fromID, "to": toID, "condition": condition, "deleted": deleted,
+	})
+	return nil
+}
+
 func createsCycle(edges []store.TaskEdge, fromID, toID string) bool {
 	adj := make(map[string][]string)
 	for _, ed := range edges {
@@ -339,10 +400,15 @@ func (e *Engine) EnsureMasterTask(wfID, adapterOverride string) (store.Task, err
 		if tk, err := e.cfg.Store.GetTask(wf.MasterTaskID); err == nil {
 			if tk.CurrentRunID != "" {
 				if run, rerr := e.cfg.Store.GetRun(tk.CurrentRunID); rerr == nil && run.Status == "running" {
-					return tk, nil
+					if _, alive := e.cfg.Transport.IdleDuration(tk.Host, run.PtyID); alive {
+						return tk, nil
+					}
+					// Stale run left over from a previous flowd process: close it cleanly before re-spawning.
+					_ = e.cfg.Store.FinishRun(run.ID, "done", "", "master session lost across daemon restart", nil)
+					_ = e.cfg.Store.UpdateTaskStatus(tk.ID, "idle", run.ID)
 				}
 			}
-			// Re-spawn exited master session transparently
+			// Re-spawn exited or stale master session transparently
 			if err := e.spawnMasterSession(wf, tk); err != nil {
 				return store.Task{}, err
 			}
@@ -488,6 +554,7 @@ func (e *Engine) DispatchTask(req DispatchRequest) (store.TaskRun, error) {
 		_ = e.cfg.Store.UpdateTaskStatus(tk.ID, "gate_pending", "")
 		_ = e.cfg.Store.UpdateWorkflowStatus(wf.ID, "waiting_gate")
 		e.emit(wf.ID, tk.ID, "gate.hit", map[string]any{"display_name": tk.DisplayName, "reason": "human approval required"})
+		e.enqueueMasterNotification(wf.ID, tk.ID, "gate.hit", fmt.Sprintf("%s (gate_pending)", tk.DisplayName), req.InputArtifactIDs)
 		return store.TaskRun{}, nil
 	}
 
@@ -785,11 +852,13 @@ func (e *Engine) HandleReport(rep protocol.ReportPayload) error {
 		_ = e.cfg.Store.UpdateTaskStatus(tk.ID, "gate_pending", run.ID)
 		_ = e.cfg.Store.UpdateWorkflowStatus(run.WfID, "waiting_gate")
 		e.emit(run.WfID, tk.ID, "gate.hit", map[string]any{"reason": rep.Summary, "status": "need_human"})
+		e.enqueueMasterNotification(run.WfID, tk.ID, "gate.hit", formatNoticeSummary(tk.DisplayName, "need_human", rep.Summary), newArtifactIDs)
 
 	case "blocked", "failed":
 		_ = e.cfg.Store.UpdateTaskStatus(tk.ID, rep.Status, run.ID)
 		_ = e.cfg.Store.UpdateWorkflowStatus(run.WfID, "failed")
 		e.emit(run.WfID, tk.ID, "task.status", map[string]any{"status": rep.Status, "summary": rep.Summary})
+		e.enqueueMasterNotification(run.WfID, tk.ID, "task."+rep.Status, formatNoticeSummary(tk.DisplayName, rep.Status, rep.Summary), newArtifactIDs)
 
 	default:
 		_ = e.cfg.Store.UpdateTaskStatus(tk.ID, "failed", run.ID)
@@ -892,10 +961,12 @@ func (e *Engine) advanceDAG(fromTask store.Task, verdict, summary string, produc
 				// Loop circuit breaker tripped -> escalate to Human Gate
 				_ = e.cfg.Store.UpdateTaskStatus(fromTask.ID, "gate_pending", fromTask.CurrentRunID)
 				_ = e.cfg.Store.UpdateWorkflowStatus(fromTask.WfID, "waiting_gate")
+				reason := fmt.Sprintf("max_loops (%d) reached on reject edge to %s", ed.MaxLoops, ed.ToTaskID)
 				e.emit(fromTask.WfID, fromTask.ID, "gate.hit", map[string]any{
-					"reason":    fmt.Sprintf("max_loops (%d) reached on reject edge to %s", ed.MaxLoops, ed.ToTaskID),
+					"reason":    reason,
 					"max_loops": ed.MaxLoops,
 				})
+				e.enqueueMasterNotification(fromTask.WfID, fromTask.ID, "gate.hit", formatNoticeSummary(fromTask.DisplayName, "gate_pending", reason), producedArtifactIDs)
 				return
 			}
 			newCnt, _ := e.cfg.Store.IncrementEdgeLoopCount(ed.ID)
@@ -918,11 +989,13 @@ func (e *Engine) advanceDAG(fromTask store.Task, verdict, summary string, produc
 			_ = e.cfg.Store.UpdateTaskStatus(fromTask.ID, "gate_pending", fromTask.CurrentRunID)
 			_ = e.cfg.Store.UpdateWorkflowStatus(fromTask.WfID, "waiting_gate")
 			e.emit(fromTask.WfID, fromTask.ID, "gate.hit", map[string]any{"reason": "verdict rejected with no on_reject edge"})
+			e.enqueueMasterNotification(fromTask.WfID, fromTask.ID, "gate.hit", formatNoticeSummary(fromTask.DisplayName, "rejected", summary), producedArtifactIDs)
 		}
 		return
 	}
 
 	// Normal pass / always advancement with fan-out & fan-in support
+	hasForwardEdge := false
 	for _, ed := range edges {
 		if ed.FromTaskID != fromTask.ID {
 			continue
@@ -930,6 +1003,7 @@ func (e *Engine) advanceDAG(fromTask store.Task, verdict, summary string, produc
 		if ed.Condition != "on_pass" && ed.Condition != "always" {
 			continue
 		}
+		hasForwardEdge = true
 		if !isFanInReady(ed.ToTaskID, edges, taskByID) {
 			continue
 		}
@@ -942,6 +1016,15 @@ func (e *Engine) advanceDAG(fromTask store.Task, verdict, summary string, produc
 			TaskID:           ed.ToTaskID,
 			InputArtifactIDs: inputIDs,
 		})
+	}
+
+	// Notify Master on leaf branch completion or explicit notify_master flag.
+	if fromTask.Kind == "worker" && (fromTask.NotifyMaster || !hasForwardEdge) {
+		evType := "branch.done"
+		if fromTask.NotifyMaster && hasForwardEdge {
+			evType = "task.notify"
+		}
+		e.enqueueMasterNotification(fromTask.WfID, fromTask.ID, evType, formatNoticeSummary(fromTask.DisplayName, "done", summary), producedArtifactIDs)
 	}
 
 	// Check if entire workflow is done
@@ -1134,15 +1217,31 @@ func (e *Engine) SendToTask(taskID, message string) error {
 	}
 	if tk.CurrentRunID != "" {
 		if run, rerr := e.cfg.Store.GetRun(tk.CurrentRunID); rerr == nil && run.Status == "running" {
-			payload := message
-			if !strings.HasSuffix(payload, "\n") {
-				payload += "\n"
+			// For local PTYs, verify the in-memory session is actually alive (e.g. after daemon restart).
+			localDead := (tk.Host == "" || tk.Host == "local")
+			if localDead {
+				if _, alive := e.cfg.Transport.IdleDuration(tk.Host, run.PtyID); alive {
+					localDead = false
+				}
 			}
-			if err := e.cfg.Transport.SendInput(tk.Host, run.PtyID, payload); err != nil {
-				return err
+			if !localDead {
+				var sendErr error
+				if !strings.ContainsAny(strings.TrimRight(message, "\r\n"), "\r\n") {
+					sendErr = e.cfg.Transport.SendLine(tk.Host, run.PtyID, message)
+				} else {
+					payload := message
+					if !strings.HasSuffix(payload, "\n") {
+						payload += "\n"
+					}
+					sendErr = e.cfg.Transport.SendInput(tk.Host, run.PtyID, payload)
+				}
+				if sendErr != nil {
+					return sendErr
+				}
+				e.emit(tk.WfID, tk.ID, "task.message", map[string]any{"message": message})
+				return nil
 			}
-			e.emit(tk.WfID, tk.ID, "task.message", map[string]any{"message": message})
-			return nil
+			_ = e.cfg.Store.FinishRun(run.ID, "done", "", "session lost across daemon restart", nil)
 		}
 	}
 	// If dormant, wake up in resume mode with this message as instruction.
@@ -1152,6 +1251,139 @@ func (e *Engine) SendToTask(taskID, message string) error {
 		ContextMode: "resume",
 	})
 	return err
+}
+
+// --- Master Inbox Notification Delivery ---
+
+func formatNoticeSummary(displayName, status, detail string) string {
+	base := fmt.Sprintf("%s (%s)", displayName, status)
+	clean := truncateOneLine(detail, 140)
+	if clean == "" {
+		return base
+	}
+	return base + ": " + clean
+}
+
+func truncateOneLine(s string, maxRunes int) string {
+	clean := strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s))
+	if maxRunes <= 0 {
+		return clean
+	}
+	runes := []rune(clean)
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+func (e *Engine) enqueueMasterNotification(wfID, taskID, eventType, summary string, artifactIDs []string) {
+	var paths []string
+	for _, aid := range artifactIDs {
+		if a, err := e.cfg.Store.GetArtifact(aid); err == nil && a.Path != "" {
+			paths = append(paths, a.Path)
+		}
+	}
+	n, err := e.cfg.Store.EnqueueMasterNotification(store.MasterNotification{
+		WfID:          wfID,
+		TaskID:        taskID,
+		EventType:     eventType,
+		Summary:       summary,
+		ArtifactPaths: paths,
+	})
+	if err != nil {
+		return
+	}
+	e.emit(wfID, taskID, "master.inbox", map[string]any{
+		"id":             n.ID,
+		"event_type":     eventType,
+		"summary":        summary,
+		"artifact_paths": paths,
+	})
+}
+
+func (e *Engine) masterNotifyLoop() {
+	ticker := time.NewTicker(e.masterNotifyTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.stopNotify:
+			return
+		case <-ticker.C:
+			e.DeliverPendingMasterNotifications()
+		}
+	}
+}
+
+// DeliverPendingMasterNotifications flushes pending inbox notices to idle running Master PTYs.
+// Busy or stopped Master sessions are left untouched until idle/reopened.
+func (e *Engine) DeliverPendingMasterNotifications() int {
+	e.notifyMu.Lock()
+	defer e.notifyMu.Unlock()
+
+	pending, err := e.cfg.Store.ListPendingMasterNotifications()
+	if err != nil || len(pending) == 0 {
+		return 0
+	}
+
+	byWf := make(map[string][]store.MasterNotification)
+	var wfOrder []string
+	for _, n := range pending {
+		if _, exists := byWf[n.WfID]; !exists {
+			wfOrder = append(wfOrder, n.WfID)
+		}
+		byWf[n.WfID] = append(byWf[n.WfID], n)
+	}
+
+	deliveredCount := 0
+	for _, wfID := range wfOrder {
+		items := byWf[wfID]
+		wf, err := e.cfg.Store.GetWorkflow(wfID)
+		if err != nil || wf.MasterTaskID == "" {
+			continue
+		}
+		mtk, err := e.cfg.Store.GetTask(wf.MasterTaskID)
+		if err != nil || mtk.Status != "running" || mtk.CurrentRunID == "" {
+			continue
+		}
+		mrun, err := e.cfg.Store.GetRun(mtk.CurrentRunID)
+		if err != nil || mrun.Status != "running" || mrun.PtyID == "" {
+			continue
+		}
+		idle, alive := e.cfg.Transport.IdleDuration(mtk.Host, mrun.PtyID)
+		if !alive || idle < e.masterNotifyIdle {
+			continue
+		}
+
+		msg := buildMasterNotificationMessage(wfID, items)
+		if err := e.cfg.Transport.SendLine(mtk.Host, mrun.PtyID, msg); err != nil {
+			continue
+		}
+		ids := make([]int64, 0, len(items))
+		for _, it := range items {
+			ids = append(ids, it.ID)
+		}
+		if err := e.cfg.Store.MarkMasterNotificationsDelivered(ids); err != nil {
+			continue
+		}
+		deliveredCount += len(ids)
+		e.emit(wfID, mtk.ID, "master.notified", map[string]any{
+			"count":            len(ids),
+			"notification_ids": ids,
+			"message":          msg,
+		})
+	}
+	return deliveredCount
+}
+
+func buildMasterNotificationMessage(wfID string, items []store.MasterNotification) string {
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		parts = append(parts, fmt.Sprintf("[%s] %s", it.EventType, truncateOneLine(it.Summary, 100)))
+	}
+	return fmt.Sprintf(
+		"[flowd 通知] %d 条里程碑待处理：%s。请先执行 flow wf state --ack %s 查看最新状态与产物并推进下一步。",
+		len(items), strings.Join(parts, "；"), wfID,
+	)
 }
 
 func (e *Engine) AttachTask(taskID, clientID string, rw io.ReadWriter, rows, cols uint16) error {

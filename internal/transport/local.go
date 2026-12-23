@@ -2,6 +2,7 @@ package transport
 
 import (
 	"io"
+	"time"
 
 	"hyprflow/internal/ptybroker"
 )
@@ -32,6 +33,14 @@ func (l *LocalTransport) Attach(_, sessionID, clientID string, rw io.ReadWriter,
 
 func (l *LocalTransport) SendInput(_, sessionID, text string) error {
 	return l.broker.SendInput(sessionID, text)
+}
+
+func (l *LocalTransport) SendLine(_, sessionID, line string) error {
+	return l.broker.SendLine(sessionID, line)
+}
+
+func (l *LocalTransport) IdleDuration(_, sessionID string) (time.Duration, bool) {
+	return l.broker.IdleDuration(sessionID)
 }
 
 func (l *LocalTransport) Tail(_, sessionID string, lines int) (string, error) {

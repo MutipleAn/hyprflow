@@ -14,6 +14,18 @@ Rectangle {
     property string selectedTaskId: ""
     property var layoutData: ({ nodes: [], edges: [], width: 640, height: 320 })
 
+    // Zoom & Fit-to-View state (auto-fits wide multi-subtree DAGs down to minFitScale)
+    property bool fitMode: true
+    property real manualZoom: 1.0
+    readonly property real minFitScale: 0.62
+    readonly property real effectiveZoom: {
+        if (!fitMode) return manualZoom;
+        if (width <= 20 || height <= 20 || !layoutData || layoutData.width <= 0 || layoutData.height <= 0) return 1.0;
+        var sx = (width - 8) / layoutData.width;
+        var sy = (height - 8) / layoutData.height;
+        return Math.max(minFitScale, Math.min(1.0, Math.min(sx, sy)));
+    }
+
     signal taskSelected(string taskId)
     signal taskOpenRequested(string taskId)
     signal taskRenameRequested(string taskId)
@@ -22,9 +34,34 @@ Rectangle {
     signal gateRejectRequested(string taskId)
     signal openMasterRequested()
 
+    function toggleFit() {
+        if (fitMode) {
+            fitMode = false;
+            manualZoom = 1.0;
+        } else {
+            fitMode = true;
+        }
+        Qt.callLater(ensureSelectedVisible);
+    }
+
+    function zoomBy(delta) {
+        if (fitMode) {
+            manualZoom = effectiveZoom;
+            fitMode = false;
+        }
+        manualZoom = Math.max(0.45, Math.min(1.6, Math.round((manualZoom + delta) * 20) / 20));
+        Qt.callLater(ensureSelectedVisible);
+    }
+
+    function resetZoom() {
+        fitMode = false;
+        manualZoom = 1.0;
+        Qt.callLater(ensureSelectedVisible);
+    }
+
     function recompute() {
         layoutData = DagLayout.computeLayout(tasks, edges, Math.max(width - 8, 560));
-        // Auto-select first worker node if selection is missing or deleted
+        // Keep current selection if still present; otherwise focus active node (gate/running/failed/pending)
         var found = false;
         for (var i = 0; i < layoutData.nodes.length; i++) {
             if (layoutData.nodes[i].id === selectedTaskId) {
@@ -33,11 +70,14 @@ Rectangle {
             }
         }
         if (!found && layoutData.nodes.length > 0) {
-            selectedTaskId = layoutData.nodes[0].id;
+            selectedTaskId = DagLayout.pickDefaultTaskId(layoutData.nodes);
             taskSelected(selectedTaskId);
         }
         edgeCanvas.requestPaint();
-        Qt.callLater(ensureSelectedVisible);
+        Qt.callLater(function() {
+            edgeCanvas.requestPaint();
+            ensureSelectedVisible();
+        });
     }
 
     function ensureSelectedVisible() {
@@ -51,20 +91,25 @@ Rectangle {
         }
         if (!node || flick.width <= 0 || flick.height <= 0) return;
 
+        var z = effectiveZoom;
+        var nx = node.x * z;
+        var ny = node.y * z;
+        var nw = node.w * z;
+        var nh = node.h * z;
         var margin = 28;
         var maxX = Math.max(0, flick.contentWidth - flick.width);
         var maxY = Math.max(0, flick.contentHeight - flick.height);
 
-        if (node.y - margin < flick.contentY) {
-            flick.contentY = Math.max(0, node.y - margin);
-        } else if (node.y + node.h + margin > flick.contentY + flick.height) {
-            flick.contentY = Math.min(maxY, node.y + node.h + margin - flick.height);
+        if (ny - margin < flick.contentY) {
+            flick.contentY = Math.max(0, ny - margin);
+        } else if (ny + nh + margin > flick.contentY + flick.height) {
+            flick.contentY = Math.min(maxY, ny + nh + margin - flick.height);
         }
 
-        if (node.x - margin < flick.contentX) {
-            flick.contentX = Math.max(0, node.x - margin);
-        } else if (node.x + node.w + margin > flick.contentX + flick.width) {
-            flick.contentX = Math.min(maxX, node.x + node.w + margin - flick.width);
+        if (nx - margin < flick.contentX) {
+            flick.contentX = Math.max(0, nx - margin);
+        } else if (nx + nw + margin > flick.contentX + flick.width) {
+            flick.contentX = Math.min(maxX, nx + nw + margin - flick.width);
         }
     }
 
@@ -164,8 +209,8 @@ Rectangle {
         id: flick
         anchors.fill: parent
         visible: layoutData.nodes.length > 0
-        contentWidth: Math.max(width, layoutData.width)
-        contentHeight: Math.max(height, layoutData.height)
+        contentWidth: Math.max(width, Math.ceil(layoutData.width * root.effectiveZoom))
+        contentHeight: Math.max(height, Math.ceil(layoutData.height * root.effectiveZoom))
         boundsBehavior: Flickable.StopAtBounds
 
         ScrollBar.vertical: ScrollBar {
@@ -175,14 +220,36 @@ Rectangle {
             policy: ScrollBar.AsNeeded
         }
 
+        // Ctrl + Wheel zoom support
+        WheelHandler {
+            acceptedModifiers: Qt.ControlModifier
+            onWheel: event => {
+                if (event.angleDelta.y > 0) root.zoomBy(0.1);
+                else if (event.angleDelta.y < 0) root.zoomBy(-0.1);
+            }
+        }
+
         Item {
-            width: flick.contentWidth
-            height: flick.contentHeight
+            id: stage
+            width: layoutData.width
+            height: layoutData.height
+            x: Math.max(0, Math.round((flick.contentWidth - layoutData.width * root.effectiveZoom) / 2))
+            y: 0
+
+            transform: Scale {
+                origin.x: 0
+                origin.y: 0
+                xScale: root.effectiveZoom
+                yScale: root.effectiveZoom
+            }
 
             // Directed edges + curved bounded on_reject loop arrows
             Canvas {
                 id: edgeCanvas
-                anchors.fill: parent
+                width: stage.width
+                height: stage.height
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
 
                 onPaint: {
                     var ctx = getContext("2d");
@@ -196,45 +263,55 @@ Rectangle {
 
                         ctx.save();
                         if (ed.isBack) {
-                            // Draw right-side sweeping dashed back-edge for on_reject loops
-                            var sx = src.x + src.w;
+                            var laneOffset = (ed.lane || 0) * 20;
+                            var sweep = 42 + laneOffset;
+                            var isLeft = ed.side === "left";
+                            var sx = isLeft ? src.x : (src.x + src.w);
                             var sy = src.y + src.h / 2;
-                            var tx = dst.x + dst.w;
+                            var tx = isLeft ? dst.x : (dst.x + dst.w);
                             var ty = dst.y + dst.h / 2;
-                            var ctrlX = Math.max(sx, tx) + 54;
+                            var ctrlX = isLeft ? (Math.min(sx, tx) - sweep) : (Math.max(sx, tx) + sweep);
 
                             ctx.strokeStyle = Theme.amber;
                             ctx.lineWidth = 1.6;
                             ctx.setLineDash([5, 4]);
                             ctx.beginPath();
                             ctx.moveTo(sx, sy);
-                            ctx.bezierCurveTo(ctrlX, sy, ctrlX, ty, tx + 6, ty);
+                            ctx.bezierCurveTo(ctrlX, sy, ctrlX, ty, isLeft ? (tx - 6) : (tx + 6), ty);
                             ctx.stroke();
 
-                            // Arrowhead pointing left into target card
+                            // Arrowhead pointing into target card side
                             ctx.setLineDash([]);
                             ctx.fillStyle = Theme.amber;
                             ctx.beginPath();
-                            ctx.moveTo(tx + 2, ty);
-                            ctx.lineTo(tx + 10, ty - 4);
-                            ctx.lineTo(tx + 10, ty + 4);
+                            if (isLeft) {
+                                ctx.moveTo(tx - 2, ty);
+                                ctx.lineTo(tx - 10, ty - 4);
+                                ctx.lineTo(tx - 10, ty + 4);
+                            } else {
+                                ctx.moveTo(tx + 2, ty);
+                                ctx.lineTo(tx + 10, ty - 4);
+                                ctx.lineTo(tx + 10, ty + 4);
+                            }
                             ctx.closePath();
                             ctx.fill();
 
-                            // Loop counter pill label
+                            // Loop counter pill label tucked inside reserved corridor
                             if (ed.maxLoops > 0) {
-                                var lx = ctrlX - 10;
+                                var apexX = isLeft
+                                    ? (0.25 * (sx + tx) / 2 + 0.75 * ctrlX)
+                                    : (0.25 * (sx + tx) / 2 + 0.75 * ctrlX);
                                 var ly = (sy + ty) / 2;
-                                var lbl = "reject " + ed.loopCount + "/" + ed.maxLoops;
+                                var lbl = ed.loopCount + "/" + ed.maxLoops;
                                 ctx.font = "10px monospace";
                                 var tw = ctx.measureText(lbl).width + 10;
                                 ctx.fillStyle = Theme.mantle;
-                                ctx.fillRect(lx - tw / 2, ly - 9, tw, 18);
+                                ctx.fillRect(apexX - tw / 2, ly - 9, tw, 18);
                                 ctx.strokeStyle = Theme.amber;
                                 ctx.lineWidth = 1;
-                                ctx.strokeRect(lx - tw / 2, ly - 9, tw, 18);
+                                ctx.strokeRect(apexX - tw / 2, ly - 9, tw, 18);
                                 ctx.fillStyle = Theme.amber;
-                                ctx.fillText(lbl, lx - tw / 2 + 5, ly + 3);
+                                ctx.fillText(lbl, apexX - tw / 2 + 5, ly + 3);
                             }
                         } else {
                             // Smooth vertical cubic bezier forward edge
@@ -290,6 +367,40 @@ Rectangle {
                     onRejectGateRequested: tid => root.gateRejectRequested(tid)
                 }
             }
+        }
+    }
+
+    // Subtle Zoom / Fit-to-View pill (top-right corner)
+    Rectangle {
+        visible: layoutData.nodes.length > 0 && (Math.abs(root.effectiveZoom - 1.0) > 0.01 || !root.fitMode)
+        anchors.top: parent.top
+        anchors.topMargin: 10
+        anchors.right: parent.right
+        anchors.rightMargin: 12
+        width: zoomPillTxt.implicitWidth + 16
+        height: 22
+        radius: 5
+        z: 10
+        color: zoomPillMouse.containsMouse ? Theme.surface0 : Qt.rgba(0.11, 0.11, 0.16, 0.88)
+        border.width: 1
+        border.color: root.fitMode ? Theme.cyan : Theme.surface2
+
+        Text {
+            id: zoomPillTxt
+            anchors.centerIn: parent
+            text: (root.fitMode ? "FIT " : "ZOOM ") + Math.round(root.effectiveZoom * 100) + "% [f]"
+            color: root.fitMode ? Theme.cyan : Theme.subtext0
+            font.family: Theme.monoFont
+            font.pixelSize: 10
+            font.bold: true
+        }
+
+        MouseArea {
+            id: zoomPillMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.toggleFit()
         }
     }
 }

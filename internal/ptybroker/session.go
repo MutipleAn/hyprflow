@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -53,6 +54,7 @@ type Session struct {
 	lastRows   uint16
 	lastCols   uint16
 	lastOutput time.Time
+	lastInput  time.Time
 	exited     bool
 	exitCode   int
 	doneCh     chan struct{}
@@ -84,6 +86,7 @@ func StartSession(cfg SpawnConfig) (*Session, error) {
 		return nil, fmt.Errorf("pty start %q: %w", cfg.Cmd[0], err)
 	}
 
+	now := time.Now()
 	s := &Session{
 		ID:         cfg.ID,
 		ptmx:       ptmx,
@@ -95,7 +98,8 @@ func StartSession(cfg SpawnConfig) (*Session, error) {
 		clients:    make(map[string]*clientConn),
 		lastRows:   rows,
 		lastCols:   cols,
-		lastOutput: time.Now(),
+		lastOutput: now,
+		lastInput:  now,
 		doneCh:     make(chan struct{}),
 	}
 
@@ -255,6 +259,9 @@ func (s *Session) Attach(clientID string, rw io.ReadWriter, initRows, initCols u
 			switch f.Type {
 			case protocol.FrameStdin:
 				if s.promoteOrCheckControl(clientID, f.Payload) {
+					s.mu.Lock()
+					s.lastInput = time.Now()
+					s.mu.Unlock()
 					if _, werr := s.ptmx.Write(f.Payload); werr != nil {
 						errCh <- werr
 						return
@@ -352,11 +359,51 @@ func (s *Session) applyResizeBounce(rows, cols uint16) {
 func (s *Session) SendInput(text string) error {
 	s.mu.Lock()
 	exited := s.exited
+	if !exited {
+		s.lastInput = time.Now()
+	}
 	s.mu.Unlock()
 	if exited {
 		return errors.New("ptybroker: session already exited")
 	}
 	_, err := s.ptmx.Write([]byte(text))
+	return err
+}
+
+// SendLine writes a single-line prompt followed by a short pause and CR so both
+// standard shells and raw-mode TUI CLIs (agy/claude/qoder) reliably submit it.
+func (s *Session) SendLine(line string) error {
+	clean := strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(line))
+	if clean == "" {
+		return nil
+	}
+	s.mu.Lock()
+	exited := s.exited
+	if !exited {
+		s.lastInput = time.Now()
+	}
+	s.mu.Unlock()
+	if exited {
+		return errors.New("ptybroker: session already exited")
+	}
+	if _, err := s.ptmx.Write([]byte(clean)); err != nil {
+		return err
+	}
+	select {
+	case <-s.doneCh:
+		return errors.New("ptybroker: session exited during submit")
+	case <-time.After(120 * time.Millisecond):
+	}
+	s.mu.Lock()
+	exited = s.exited
+	if !exited {
+		s.lastInput = time.Now()
+	}
+	s.mu.Unlock()
+	if exited {
+		return errors.New("ptybroker: session already exited")
+	}
+	_, err := s.ptmx.Write([]byte("\r"))
 	return err
 }
 
@@ -374,6 +421,19 @@ func (s *Session) LastOutputTime() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lastOutput
+}
+
+func (s *Session) IdleDuration() (time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.exited {
+		return 0, false
+	}
+	last := s.lastOutput
+	if s.lastInput.After(last) {
+		last = s.lastInput
+	}
+	return time.Since(last), true
 }
 
 func (s *Session) IsRunning() bool {

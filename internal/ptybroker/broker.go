@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 )
 
 var ErrSessionNotFound = errors.New("pty session not found")
@@ -51,6 +52,22 @@ func (b *Broker) SendInput(id, text string) error {
 		return ErrSessionNotFound
 	}
 	return s.SendInput(text)
+}
+
+func (b *Broker) SendLine(id, line string) error {
+	s, ok := b.Get(id)
+	if !ok {
+		return ErrSessionNotFound
+	}
+	return s.SendLine(line)
+}
+
+func (b *Broker) IdleDuration(id string) (time.Duration, bool) {
+	s, ok := b.Get(id)
+	if !ok {
+		return 0, false
+	}
+	return s.IdleDuration()
 }
 
 func (b *Broker) Tail(id string, lines int) (string, error) {

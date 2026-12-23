@@ -617,6 +617,23 @@ func (m *Manager) handleFlowEvent(ev store.Event) {
 		}
 		m.applyRename(p.TargetType, p.TargetID, p.DisplayName)
 
+	case "master.inbox":
+		if !m.cfg.EnableNotify {
+			return
+		}
+		var p struct {
+			EventType string `json:"event_type"`
+			Summary   string `json:"summary"`
+		}
+		if json.Unmarshal(ev.PayloadJSON, &p) != nil {
+			return
+		}
+		// gate.hit and task.failed/blocked already emit notifications via applyTaskStateUpdate.
+		if p.EventType == "branch.done" || p.EventType == "task.notify" {
+			msg := fmt.Sprintf("[DONE] %s", p.Summary)
+			m.sendNotification(5, ColorGreen, msg)
+		}
+
 	case "task.status", "handoff", "gate.hit", "gate.resolved", "master.started":
 		if ev.TaskID == "" {
 			return

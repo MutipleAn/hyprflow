@@ -218,13 +218,24 @@ func (s *Server) dispatchRPC(method string, params json.RawMessage) (any, error)
 
 	case "workflow.state":
 		var p struct {
-			WfID         string `json:"wf_id"`
-			RecentEvents int    `json:"recent_events"`
+			WfID             string `json:"wf_id"`
+			RecentEvents     int    `json:"recent_events"`
+			AckNotifications bool   `json:"ack_notifications"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		return s.eng.GetWorkflowState(p.WfID, p.RecentEvents)
+		return s.eng.GetWorkflowStateWithOptions(p.WfID, p.RecentEvents, p.AckNotifications)
+
+	case "notifications.ack":
+		var p struct {
+			WfID string `json:"wf_id"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		n, err := s.eng.AckMasterNotifications(p.WfID)
+		return map[string]any{"ok": true, "acked": n}, err
 
 	case "workflow.rename":
 		var p struct {
@@ -276,6 +287,18 @@ func (s *Server) dispatchRPC(method string, params json.RawMessage) (any, error)
 			return nil, err
 		}
 		return map[string]bool{"ok": true}, s.eng.LinkTasks(p.WfID, p.FromTaskID, p.ToTaskID, p.Condition, p.MaxLoops)
+
+	case "task.unlink":
+		var p struct {
+			WfID       string `json:"wf_id"`
+			FromTaskID string `json:"from_task_id"`
+			ToTaskID   string `json:"to_task_id"`
+			Condition  string `json:"condition"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, s.eng.UnlinkTasks(p.WfID, p.FromTaskID, p.ToTaskID, p.Condition)
 
 	case "task.delete":
 		var p struct {
