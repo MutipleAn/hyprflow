@@ -613,6 +613,7 @@ func (e *Engine) DispatchTask(req DispatchRequest) (store.TaskRun, error) {
 		CallbackSock:   e.cfg.CallbackSock,
 		ReportFile:     reportFile,
 		ArtifactDir:    artDir,
+		ReportChannel:  prof.ReportChannel,
 	})
 	if err != nil {
 		_, _ = e.cfg.Store.ReleaseLocksByRun(runID)

@@ -22,6 +22,7 @@ type PromptParams struct {
 	CallbackSock   string
 	ReportFile     string
 	ArtifactDir    string
+	ReportChannel  string
 }
 
 // WritePromptFile writes a self-contained prompt.md to avoid PTY paste truncation or quoting bugs.
@@ -63,12 +64,27 @@ func WritePromptFile(p PromptParams) (string, error) {
 		b.WriteString("\n")
 	}
 
-	b.WriteString("## Completion Reporting Protocol (Level 1)\n\n")
-	b.WriteString("When finished, report completion via ONE of the following:\n")
-	b.WriteString("1. **MCP Tool (preferred)**: call `flow_report_result(status, verdict, summary, artifacts)`.\n")
-	fmt.Fprintf(&b, "2. **CLI Command**:\n   ```bash\n   flow report --sock %s --run %s --token %s --status done --verdict pass --summary \"<brief summary>\" --artifact output=%s/<file>\n   ```\n",
+	b.WriteString("## Completion Reporting Protocol\n\n")
+	b.WriteString("- **Status/Verdict**: pass/fix-ready -> `status=done, verdict=pass`; confirmed code/build/image defect -> `status=done, verdict=reject`; env/serial/network/credential fault -> `status=blocked` (never `reject`); human decision needed -> `status=need_human`.\n")
+	b.WriteString("- **Payload**: keep `summary` concise (<=400 chars); save detailed reports/plans as files in Artifact Output Dir and attach via `artifacts`.\n")
+
+	cliCmd := fmt.Sprintf("flow report --sock %s --run %s --token %s --status done --verdict pass --summary \"<concise summary>\" --artifact output=%s/<file>",
 		p.CallbackSock, p.RunID, p.AttemptToken, p.ArtifactDir)
-	fmt.Fprintf(&b, "3. **Atomic JSON Fallback**: write `flow.report/v1` JSON to `%s.tmp` and `mv` to `%s`.\n", p.ReportFile, p.ReportFile)
+
+	switch p.ReportChannel {
+	case "mcp":
+		b.WriteString("- **Report (MCP)**: call `flow_report_result(status, verdict, summary, artifacts)`.\n")
+		fmt.Fprintf(&b, "- **Fallback (CLI)**: `%s`\n", cliCmd)
+	case "cli":
+		fmt.Fprintf(&b, "- **Report (CLI)**:\n  ```bash\n  %s\n  ```\n", cliCmd)
+	case "cli_or_file":
+		fmt.Fprintf(&b, "- **Report (CLI)**:\n  ```bash\n  %s\n  ```\n", cliCmd)
+		fmt.Fprintf(&b, "- **Fallback (JSON)**: atomically write `flow.report/v1` JSON to `%s.tmp` and `mv` to `%s`.\n", p.ReportFile, p.ReportFile)
+	default:
+		b.WriteString("1. **MCP**: call `flow_report_result(status, verdict, summary, artifacts)`.\n")
+		fmt.Fprintf(&b, "2. **CLI**: `%s`\n", cliCmd)
+		fmt.Fprintf(&b, "3. **JSON**: write `flow.report/v1` to `%s.tmp` and `mv` to `%s`.\n", p.ReportFile, p.ReportFile)
+	}
 
 	promptPath := filepath.Join(p.RunDir, "prompt.md")
 	if err := os.WriteFile(promptPath, []byte(b.String()), 0o644); err != nil {
