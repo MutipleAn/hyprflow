@@ -1,0 +1,78 @@
+name: "code-lab-debug-loop"
+nodes:
+  - key: review
+    display_name: "1. 方案与测试用例评审"
+    kind: worker
+    adapter: agy-review
+    host: local
+    context_mode: fresh
+    instruction: "只读评审设计与测试用例，明确边界条件与风险项。"
+    expected_artifacts: ["review.md"]
+
+  - key: coder
+    display_name: "2. 编码构建"
+    kind: worker
+    adapter: qoder
+    host: local
+    context_mode: fresh
+    instruction: "严格按既定方案或 Debug Agent 修复方案修改源码、编译打包并记录镜像 SHA-256。"
+    expected_artifacts: ["build.md"]
+
+  - key: lab
+    display_name: "3. 真机验证"
+    kind: worker
+    adapter: qoder-lab
+    host: local
+    context_mode: fresh
+    locks: ["board-01"]
+    instruction: "在真机上刷机执行验证；不改远端源码，通过报 verdict=pass，失败附串口/日志证据报 verdict=reject。"
+    expected_artifacts: ["lab.md"]
+
+  - key: debug
+    display_name: "3d. 真机根因排查 (Debug)"
+    kind: worker
+    adapter: agy-debug
+    host: local
+    context_mode: fresh
+    instruction: "结合真机日志与远端源码定位根因。若属环境/硬件/串口故障，必须报 status=blocked 主动刹停；若需人工拍板，报 status=need_human；仅在确认代码/配置根因并给出精确到文件:行号的最小修复方案时，报 status=done verdict=pass 触发 on_fix 自动回流编码构建。"
+    expected_artifacts: ["debug-plan.md"]
+
+  - key: final_review
+    display_name: "4. 推送前终审"
+    kind: worker
+    adapter: agy-review
+    host: local
+    context_mode: fresh
+    instruction: "只读复核最终 diff 与真机验证报告，通过报 pass，需修改报 reject。"
+    expected_artifacts: ["final-review.md"]
+
+  - key: gate
+    display_name: "5. 人工放行门控"
+    kind: gate
+    instruction: "人工确认终审与真机报告后放行。"
+
+edges:
+  - from: review
+    to: coder
+    condition: on_pass
+  - from: coder
+    to: lab
+    condition: on_pass
+  - from: lab
+    to: debug
+    condition: on_reject
+    max_loops: 2
+  - from: debug
+    to: coder
+    condition: on_fix
+    max_loops: 2
+  - from: lab
+    to: final_review
+    condition: on_pass
+  - from: final_review
+    to: coder
+    condition: on_reject
+    max_loops: 2
+  - from: final_review
+    to: gate
+    condition: on_pass

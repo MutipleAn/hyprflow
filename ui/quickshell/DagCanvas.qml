@@ -262,7 +262,77 @@ Rectangle {
                         var dst = ed.to;
 
                         ctx.save();
-                        if (ed.isBack) {
+                        if (ed.isBack && ed.style === "horiz_right") {
+                            // Horizontal dashed amber arrow into a right-side reject handler (e.g. 3 -> 3d Debug)
+                            var hx1 = src.x + src.w;
+                            var hy = src.y + src.h / 2;
+                            var hx2 = dst.x;
+                            ctx.strokeStyle = Theme.amber;
+                            ctx.lineWidth = 1.6;
+                            ctx.setLineDash([5, 4]);
+                            ctx.beginPath();
+                            ctx.moveTo(hx1, hy);
+                            ctx.lineTo(hx2 - 6, hy);
+                            ctx.stroke();
+
+                            ctx.setLineDash([]);
+                            ctx.fillStyle = Theme.amber;
+                            ctx.beginPath();
+                            ctx.moveTo(hx2 - 1, hy);
+                            ctx.lineTo(hx2 - 9, hy - 4);
+                            ctx.lineTo(hx2 - 9, hy + 4);
+                            ctx.closePath();
+                            ctx.fill();
+
+                            if (ed.maxLoops > 0) {
+                                var hmx = (hx1 + hx2) / 2;
+                                var hlbl = ed.loopCount + "/" + ed.maxLoops;
+                                ctx.font = "10px monospace";
+                                var htw = ctx.measureText(hlbl).width + 10;
+                                ctx.fillStyle = Theme.mantle;
+                                ctx.fillRect(hmx - htw / 2, hy - 22, htw, 16);
+                                ctx.strokeStyle = Theme.amber;
+                                ctx.lineWidth = 1;
+                                ctx.strokeRect(hmx - htw / 2, hy - 22, htw, 16);
+                                ctx.fillStyle = Theme.amber;
+                                ctx.fillText(hlbl, hmx - htw / 2 + 5, hy - 11);
+                            }
+                        } else if (ed.isBack && ed.style === "fix_up_left") {
+                            // Curved dashed green arrow from right-side Debug node up-left into Coding node (3d -> 2)
+                            var fx1 = src.x + src.w / 2;
+                            var fy1 = src.y;
+                            var fx2 = dst.x + dst.w;
+                            var fy2 = dst.y + dst.h / 2;
+                            ctx.strokeStyle = Theme.green;
+                            ctx.lineWidth = 1.7;
+                            ctx.setLineDash([5, 4]);
+                            ctx.beginPath();
+                            ctx.moveTo(fx1, fy1);
+                            ctx.bezierCurveTo(fx1, fy2, fx1, fy2, fx2 + 6, fy2);
+                            ctx.stroke();
+
+                            ctx.setLineDash([]);
+                            ctx.fillStyle = Theme.green;
+                            ctx.beginPath();
+                            ctx.moveTo(fx2 + 2, fy2);
+                            ctx.lineTo(fx2 + 10, fy2 - 4);
+                            ctx.lineTo(fx2 + 10, fy2 + 4);
+                            ctx.closePath();
+                            ctx.fill();
+
+                            var flbl = ed.maxLoops > 0 ? ("fix " + ed.loopCount + "/" + ed.maxLoops) : "fix";
+                            var flx = fx1 - 32;
+                            var fly = fy2;
+                            ctx.font = "10px monospace";
+                            var ftw = ctx.measureText(flbl).width + 10;
+                            ctx.fillStyle = Theme.mantle;
+                            ctx.fillRect(flx - ftw / 2, fly - 9, ftw, 18);
+                            ctx.strokeStyle = Theme.green;
+                            ctx.lineWidth = 1;
+                            ctx.strokeRect(flx - ftw / 2, fly - 9, ftw, 18);
+                            ctx.fillStyle = Theme.green;
+                            ctx.fillText(flbl, flx - ftw / 2 + 5, fly + 3);
+                        } else if (ed.isBack) {
                             var laneOffset = (ed.lane || 0) * 20;
                             var sweep = 42 + laneOffset;
                             var isLeft = ed.side === "left";
@@ -271,8 +341,9 @@ Rectangle {
                             var tx = isLeft ? dst.x : (dst.x + dst.w);
                             var ty = dst.y + dst.h / 2;
                             var ctrlX = isLeft ? (Math.min(sx, tx) - sweep) : (Math.max(sx, tx) + sweep);
+                            var backCol = ed.condition === "on_fix" ? Theme.green : Theme.amber;
 
-                            ctx.strokeStyle = Theme.amber;
+                            ctx.strokeStyle = backCol;
                             ctx.lineWidth = 1.6;
                             ctx.setLineDash([5, 4]);
                             ctx.beginPath();
@@ -282,7 +353,7 @@ Rectangle {
 
                             // Arrowhead pointing into target card side
                             ctx.setLineDash([]);
-                            ctx.fillStyle = Theme.amber;
+                            ctx.fillStyle = backCol;
                             ctx.beginPath();
                             if (isLeft) {
                                 ctx.moveTo(tx - 2, ty);
@@ -298,19 +369,17 @@ Rectangle {
 
                             // Loop counter pill label tucked inside reserved corridor
                             if (ed.maxLoops > 0) {
-                                var apexX = isLeft
-                                    ? (0.25 * (sx + tx) / 2 + 0.75 * ctrlX)
-                                    : (0.25 * (sx + tx) / 2 + 0.75 * ctrlX);
+                                var apexX = 0.25 * (sx + tx) / 2 + 0.75 * ctrlX;
                                 var ly = (sy + ty) / 2;
-                                var lbl = ed.loopCount + "/" + ed.maxLoops;
+                                var lbl = (ed.condition === "on_fix" ? "fix " : "") + ed.loopCount + "/" + ed.maxLoops;
                                 ctx.font = "10px monospace";
                                 var tw = ctx.measureText(lbl).width + 10;
                                 ctx.fillStyle = Theme.mantle;
                                 ctx.fillRect(apexX - tw / 2, ly - 9, tw, 18);
-                                ctx.strokeStyle = Theme.amber;
+                                ctx.strokeStyle = backCol;
                                 ctx.lineWidth = 1;
                                 ctx.strokeRect(apexX - tw / 2, ly - 9, tw, 18);
-                                ctx.fillStyle = Theme.amber;
+                                ctx.fillStyle = backCol;
                                 ctx.fillText(lbl, apexX - tw / 2 + 5, ly + 3);
                             }
                         } else {

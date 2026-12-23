@@ -300,7 +300,7 @@ func (e *Engine) LinkTasks(wfID, fromID, toID, condition string, maxLoops int) e
 	if condition == "" {
 		condition = "on_pass"
 	}
-	if condition != "on_pass" && condition != "on_reject" && condition != "always" {
+	if condition != "on_pass" && condition != "on_reject" && condition != "on_fix" && condition != "always" {
 		return fmt.Errorf("invalid edge condition %q", condition)
 	}
 	// Reject unbounded cycles: any back-edge creating a cycle must declare max_loops > 0.
@@ -331,7 +331,7 @@ func (e *Engine) UnlinkTasks(wfID, fromID, toID, condition string) error {
 	if wfID == "" || fromID == "" || toID == "" {
 		return errors.New("wf_id, from_task_id, and to_task_id are required")
 	}
-	if condition != "" && condition != "on_pass" && condition != "on_reject" && condition != "always" {
+	if condition != "" && condition != "on_pass" && condition != "on_reject" && condition != "on_fix" && condition != "always" {
 		return fmt.Errorf("invalid edge condition %q", condition)
 	}
 	deleted, err := e.cfg.Store.DeleteEdge(wfID, fromID, toID, condition)
@@ -994,10 +994,40 @@ func (e *Engine) advanceDAG(fromTask store.Task, verdict, summary string, produc
 		return
 	}
 
-	// Normal pass / always advancement with fan-out & fan-in support
+	// Normal pass / always / on_fix advancement with fan-out & fan-in support
 	hasForwardEdge := false
 	for _, ed := range edges {
 		if ed.FromTaskID != fromTask.ID {
+			continue
+		}
+		if ed.Condition == "on_fix" {
+			hasForwardEdge = true
+			if ed.MaxLoops > 0 && ed.LoopCount >= ed.MaxLoops {
+				_ = e.cfg.Store.UpdateTaskStatus(fromTask.ID, "gate_pending", fromTask.CurrentRunID)
+				_ = e.cfg.Store.UpdateWorkflowStatus(fromTask.WfID, "waiting_gate")
+				reason := fmt.Sprintf("max_loops (%d) reached on fix edge to %s", ed.MaxLoops, ed.ToTaskID)
+				e.emit(fromTask.WfID, fromTask.ID, "gate.hit", map[string]any{
+					"reason":    reason,
+					"max_loops": ed.MaxLoops,
+				})
+				e.enqueueMasterNotification(fromTask.WfID, fromTask.ID, "gate.hit", formatNoticeSummary(fromTask.DisplayName, "gate_pending", reason), producedArtifactIDs)
+				return
+			}
+			newCnt, _ := e.cfg.Store.IncrementEdgeLoopCount(ed.ID)
+			e.emit(fromTask.WfID, ed.ToTaskID, "loop.triggered", map[string]any{
+				"from": fromTask.ID, "to": ed.ToTaskID, "condition": "on_fix", "loop_count": newCnt, "max_loops": ed.MaxLoops,
+			})
+			target := taskByID[ed.ToTaskID]
+			instr := target.Instruction
+			if summary != "" {
+				instr = fmt.Sprintf("%s\n\n[Fix Plan from %s (fix loop %d)]: %s", instr, fromTask.DisplayName, newCnt, summary)
+			}
+			_, _ = e.DispatchTask(DispatchRequest{
+				TaskID:           ed.ToTaskID,
+				Instruction:      instr,
+				InputArtifactIDs: producedArtifactIDs,
+				Force:            true,
+			})
 			continue
 		}
 		if ed.Condition != "on_pass" && ed.Condition != "always" {
@@ -1027,7 +1057,7 @@ func (e *Engine) advanceDAG(fromTask store.Task, verdict, summary string, produc
 		e.enqueueMasterNotification(fromTask.WfID, fromTask.ID, evType, formatNoticeSummary(fromTask.DisplayName, "done", summary), producedArtifactIDs)
 	}
 
-	// Check if entire workflow is done
+	// Check if entire workflow is done (untriggered pending on_reject-only handlers do not block completion)
 	allDone := true
 	hasWorker := false
 	freshTasks, _ := e.cfg.Store.ListTasksByWorkflow(fromTask.WfID)
@@ -1037,6 +1067,9 @@ func (e *Engine) advanceDAG(fromTask store.Task, verdict, summary string, produc
 		}
 		hasWorker = true
 		if t.Status != "done" {
+			if t.Status == "pending" && isRejectOnlyHandler(t.ID, edges) {
+				continue
+			}
 			allDone = false
 			break
 		}
@@ -1045,6 +1078,22 @@ func (e *Engine) advanceDAG(fromTask store.Task, verdict, summary string, produc
 		_ = e.cfg.Store.UpdateWorkflowStatus(fromTask.WfID, "done")
 		e.emit(fromTask.WfID, "", "workflow.done", map[string]any{"wf_id": fromTask.WfID})
 	}
+}
+
+// isRejectOnlyHandler reports whether taskID is only entered via on_reject edges (optional debug/recovery node).
+func isRejectOnlyHandler(taskID string, edges []store.TaskEdge) bool {
+	hasRejectIn := false
+	for _, ed := range edges {
+		if ed.ToTaskID != taskID {
+			continue
+		}
+		if ed.Condition == "on_reject" {
+			hasRejectIn = true
+		} else {
+			return false
+		}
+	}
+	return hasRejectIn
 }
 
 func listUnmetUpstreams(targetID string, edges []store.TaskEdge, taskByID map[string]store.Task) []string {

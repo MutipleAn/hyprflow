@@ -106,7 +106,7 @@ function computeLayout(tasks, edges, canvasWidth) {
         }
         for (var e = 0; e < cEdges.length; e++) {
             var ed = cEdges[e];
-            if (ed.condition === "on_reject") {
+            if (ed.condition === "on_reject" || ed.condition === "on_fix") {
                 backEdges.push(ed);
                 continue;
             }
@@ -114,12 +114,21 @@ function computeLayout(tasks, edges, canvasWidth) {
             fwdIn[ed.to_task_id].push(ed.from_task_id);
         }
 
-        // Longest-path topological depth from roots
+        // Identify side-branch reject handlers (nodes entered ONLY via on_reject, e.g. 3d Debug Agent)
+        var rejectSideSource = {};
+        for (var rs = 0; rs < backEdges.length; rs++) {
+            var rbed = backEdges[rs];
+            if (rbed.condition === "on_reject" && fwdIn[rbed.to_task_id].length === 0 && !rejectSideSource[rbed.to_task_id]) {
+                rejectSideSource[rbed.to_task_id] = rbed.from_task_id;
+            }
+        }
+
+        // Longest-path topological depth from true forward roots
         var depth = {};
         var queue = [];
         for (var r = 0; r < nodes.length; r++) {
             var nid = nodes[r].id;
-            if (fwdIn[nid].length === 0) {
+            if (fwdIn[nid].length === 0 && !rejectSideSource[nid]) {
                 depth[nid] = 0;
                 queue.push(nid);
             }
@@ -141,6 +150,31 @@ function computeLayout(tasks, edges, canvasWidth) {
                 if (depth[nxt] === undefined || (cand > depth[nxt] && cand < nodes.length)) {
                     depth[nxt] = cand;
                     queue.push(nxt);
+                }
+            }
+        }
+
+        // Place reject-handler side nodes on the same row as their on_reject source, then propagate any forward children
+        var sideQueue = [];
+        for (var rSide = 0; rSide < nodes.length; rSide++) {
+            var sid = nodes[rSide].id;
+            if (rejectSideSource[sid]) {
+                var srcId = rejectSideSource[sid];
+                depth[sid] = depth[srcId] !== undefined ? depth[srcId] : 0;
+                sideQueue.push(sid);
+            }
+        }
+        var sSteps = 0;
+        while (sideQueue.length > 0 && sSteps < maxSteps) {
+            sSteps++;
+            var sCur = sideQueue.shift();
+            var sNexts = fwdOut[sCur] || [];
+            for (var sj = 0; sj < sNexts.length; sj++) {
+                var sNxt = sNexts[sj];
+                var sCand = (depth[sCur] || 0) + 1;
+                if (depth[sNxt] === undefined || (sCand > depth[sNxt] && sCand < nodes.length)) {
+                    depth[sNxt] = sCand;
+                    sideQueue.push(sNxt);
                 }
             }
         }
@@ -212,6 +246,8 @@ function computeLayout(tasks, edges, canvasWidth) {
             var bed = backEdges[bi];
             var u = bed.from_task_id;
             var v = bed.to_task_id;
+            // Side-branch edges (3 --on_reject--> 3d, 3d --on_fix--> 2) use the dedicated side gap, not right U-turn corridor
+            if (rejectSideSource[v] === u || rejectSideSource[u]) continue;
             // Diamond left-child back-edge (e.g. 3a -> 2 when 2 fans out to [3a, 3b]):
             // routes on the LEFT side, so it does not need right-side corridor
             var dstKids = fwdOut[v] || [];
@@ -325,8 +361,11 @@ function computeLayout(tasks, edges, canvasWidth) {
             for (var i = 0; i < kids.length; i++) shiftSubtree(kids[i], dx);
         }
 
-        // Sort tree roots by depth ascending, then layerPos
+        // Sort tree roots: place primary roots & merge roots first, then reject-handler side branches
         treeRoots.sort(function(a, b) {
+            var sa = rejectSideSource[a] ? 1 : 0;
+            var sb = rejectSideSource[b] ? 1 : 0;
+            if (sa !== sb) return sa - sb;
             if (depth[a] !== depth[b]) return depth[a] - depth[b];
             return (layerPos[a] || 0) - (layerPos[b] || 0);
         });
@@ -335,6 +374,13 @@ function computeLayout(tasks, edges, canvasWidth) {
         for (var trIdx = 0; trIdx < treeRoots.length; trIdx++) {
             var rootId = treeRoots[trIdx];
             treeMembers[rootId] = [];
+            if (rejectSideSource[rootId]) {
+                var srcN = rejectSideSource[rootId];
+                var baseX = nodeX[srcN] !== undefined ? nodeX[srcN] : cursorX;
+                var sideX = baseX + cardW + Math.max(gapX + 48, baseLoopPad);
+                placeSubtree(rootId, sideX, rootId);
+                continue;
+            }
             var parents = fwdIn[rootId] || [];
             if (parents.length === 0) {
                 placeSubtree(rootId, cursorX, rootId);
@@ -413,14 +459,29 @@ function computeLayout(tasks, edges, canvasWidth) {
             }
         }
 
-        // Check if any left-side diamond back-edge needs extra left margin
+        // Check if any left-side diamond back-edge or right-blocked vertical back-edge needs extra left margin
         var extraLeft = 0;
         for (var lb = 0; lb < backEdges.length; lb++) {
             var lbed = backEdges[lb];
             var uL = lbed.from_task_id;
             var vL = lbed.to_task_id;
+            if (rejectSideSource[vL] === uL || rejectSideSource[uL]) continue;
             if (nodeX[uL] + cardW / 2 < nodeX[vL] - 10) {
                 extraLeft = Math.max(extraLeft, baseLoopPad);
+                continue;
+            }
+            // Check if a side card sits to the right of this vertical back-edge (e.g. 3d beside 3 blocks 4 -> 2)
+            var maxR = Math.max(nodeX[uL] + cardW, nodeX[vL] + cardW);
+            var minRowB = Math.min(depth[uL], depth[vL]);
+            var maxRowB = Math.max(depth[uL], depth[vL]);
+            for (var chk = 0; chk < nodes.length; chk++) {
+                var cnd = nodes[chk];
+                if (cnd.id === uL || cnd.id === vL) continue;
+                if (depth[cnd.id] >= minRowB && depth[cnd.id] <= maxRowB &&
+                    nodeX[cnd.id] < maxR + baseLoopPad + 80 && nodeX[cnd.id] + cardW > maxR + 4) {
+                    extraLeft = Math.max(extraLeft, baseLoopPad);
+                    break;
+                }
             }
         }
 
@@ -541,7 +602,7 @@ function computeLayout(tasks, edges, canvasWidth) {
         globalRowOffset += bandMaxRow + 1;
     }
 
-    // 3. Build laid edges with back-edge side & non-overlapping lane assignment
+    // 3. Build laid edges with back-edge style, side & non-overlapping lane assignment
     var laidEdges = [];
     var backList = [];
     for (var ei2 = 0; ei2 < safeEdges.length; ei2++) {
@@ -549,10 +610,34 @@ function computeLayout(tasks, edges, canvasWidth) {
         var src = posById[edge.from_task_id];
         var dst = posById[edge.to_task_id];
         if (!src || !dst) continue;
-        var isBack = edge.condition === "on_reject" || dst.row <= src.row;
+        var isBack = edge.condition === "on_reject" || edge.condition === "on_fix" || dst.row <= src.row;
+        var style = "forward";
         var side = "right";
-        if (isBack && (src.x + src.w / 2 < dst.x - 10)) {
-            side = "left";
+        if (isBack) {
+            if (edge.condition === "on_reject" && dst.row === src.row && dst.x > src.x + src.w / 2) {
+                style = "horiz_right";
+            } else if (edge.condition === "on_fix" && src.x > dst.x + dst.w / 2 && src.row >= dst.row) {
+                style = "fix_up_left";
+            } else {
+                style = "arc";
+                if (src.x + src.w / 2 < dst.x - 10) {
+                    side = "left";
+                } else {
+                    // Auto-flip to left if any card/side-branch occupies the right side between src and dst
+                    var maxR2 = Math.max(src.x + src.w, dst.x + dst.w);
+                    var yLo = Math.min(src.y, dst.y);
+                    var yHi = Math.max(src.y + src.h, dst.y + dst.h);
+                    for (var pn = 0; pn < positioned.length; pn++) {
+                        var other = positioned[pn];
+                        if (other.id === src.id || other.id === dst.id) continue;
+                        if (other.y < yHi && other.y + other.h > yLo &&
+                            other.x < maxR2 + baseLoopPad + 80 && other.x + other.w > maxR2 + 4) {
+                            side = "left";
+                            break;
+                        }
+                    }
+                }
+            }
         }
         var laid = {
             id: edge.id,
@@ -562,11 +647,12 @@ function computeLayout(tasks, edges, canvasWidth) {
             maxLoops: edge.max_loops || 0,
             loopCount: edge.loop_count || 0,
             isBack: isBack,
+            style: style,
             side: side,
             lane: 0
         };
         laidEdges.push(laid);
-        if (isBack) backList.push(laid);
+        if (isBack && style === "arc") backList.push(laid);
     }
 
     // Stagger overlapping back-edges on the same side & column

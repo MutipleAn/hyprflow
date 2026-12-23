@@ -548,7 +548,7 @@ func cmdTask(args []string) {
 		wfID := fs.String("wf", "", "workflow id")
 		fromID := fs.String("from", "", "from task id")
 		toID := fs.String("to", "", "to task id")
-		cond := fs.String("cond", "on_pass", "on_pass|on_reject|always")
+		cond := fs.String("cond", "on_pass", "on_pass|on_reject|on_fix|always")
 		maxLoops := fs.Int("max-loops", 0, "max loop count for cycles")
 		_ = fs.Parse(rest)
 		err := ipc.NewClient(*sock).Call("task.link", map[string]any{
@@ -565,7 +565,7 @@ func cmdTask(args []string) {
 		wfID := fs.String("wf", "", "workflow id")
 		fromID := fs.String("from", "", "from task id")
 		toID := fs.String("to", "", "to task id")
-		cond := fs.String("cond", "", "optional condition filter: on_pass|on_reject|always")
+		cond := fs.String("cond", "", "optional condition filter: on_pass|on_reject|on_fix|always")
 		_ = fs.Parse(rest)
 		err := ipc.NewClient(*sock).Call("task.unlink", map[string]any{
 			"wf_id": *wfID, "from_task_id": *fromID, "to_task_id": *toID, "condition": *cond,

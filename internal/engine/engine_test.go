@@ -226,3 +226,114 @@ func TestUnlinkTasks(t *testing.T) {
 		t.Fatalf("expected 0 edges remaining, got %d", len(edges))
 	}
 }
+
+func TestDebugOnFixLoopAndActiveBrake(t *testing.T) {
+	eng := newTestEngine(t)
+
+	// Subcase 1: Clean first-pass completes workflow even when optional on_reject Debug node stays pending
+	wfClean, err := eng.CreateWorkflow("debug-clean-pass", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	review, _ := eng.UpsertTask(store.Task{WfID: wfClean.ID, DisplayName: "1. Review", Kind: "worker", Adapter: "test_sleep"})
+	coder, _ := eng.UpsertTask(store.Task{WfID: wfClean.ID, DisplayName: "2. Coder", Kind: "worker", Adapter: "test_sleep"})
+	lab, _ := eng.UpsertTask(store.Task{WfID: wfClean.ID, DisplayName: "3. Lab", Kind: "worker", Adapter: "test_sleep"})
+	dbg, _ := eng.UpsertTask(store.Task{WfID: wfClean.ID, DisplayName: "3d. Debug", Kind: "worker", Adapter: "test_sleep"})
+
+	if err := eng.LinkTasks(wfClean.ID, review.ID, coder.ID, "on_pass", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.LinkTasks(wfClean.ID, coder.ID, lab.ID, "on_pass", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.LinkTasks(wfClean.ID, lab.ID, dbg.ID, "on_reject", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.LinkTasks(wfClean.ID, dbg.ID, coder.ID, "on_fix", 2); err != nil {
+		t.Fatal(err)
+	}
+
+	// on_fix incoming edge to Coder must NOT block initial 1 -> 2 fan-in!
+	rRev, err := eng.DispatchTask(DispatchRequest{TaskID: review.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.HandleReport(protocol.ReportPayload{
+		Protocol: "flow.report/v1", RunID: rRev.ID, AttemptToken: rRev.AttemptToken, Status: "done", Verdict: "pass", Summary: "spec ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tkCoder, _ := eng.cfg.Store.GetTask(coder.ID)
+	if tkCoder.Status != "running" {
+		t.Fatalf("expected Coder auto-dispatched despite pending Debug on_fix edge, got %s", tkCoder.Status)
+	}
+	rCod, _ := eng.cfg.Store.GetRun(tkCoder.CurrentRunID)
+	_ = eng.HandleReport(protocol.ReportPayload{
+		Protocol: "flow.report/v1", RunID: rCod.ID, AttemptToken: rCod.AttemptToken, Status: "done", Verdict: "pass", Summary: "built",
+	})
+	tkLab, _ := eng.cfg.Store.GetTask(lab.ID)
+	if tkLab.Status != "running" {
+		t.Fatalf("expected Lab running, got %s", tkLab.Status)
+	}
+	rLab, _ := eng.cfg.Store.GetRun(tkLab.CurrentRunID)
+	_ = eng.HandleReport(protocol.ReportPayload{
+		Protocol: "flow.report/v1", RunID: rLab.ID, AttemptToken: rLab.AttemptToken, Status: "done", Verdict: "pass", Summary: "lab green",
+	})
+	wfState, _ := eng.cfg.Store.GetWorkflow(wfClean.ID)
+	if wfState.Status != "done" {
+		t.Fatalf("expected workflow done when optional Debug node never triggered, got %s", wfState.Status)
+	}
+
+	// Subcase 2: Lab reject -> Debug -> on_fix -> Coder -> Lab, plus Debug active brake (blocked)
+	wfFix, _ := eng.CreateWorkflow("debug-fix-loop", t.TempDir())
+	c2, _ := eng.UpsertTask(store.Task{WfID: wfFix.ID, DisplayName: "2. Coder", Kind: "worker", Adapter: "test_sleep", Instruction: "Build firmware"})
+	l2, _ := eng.UpsertTask(store.Task{WfID: wfFix.ID, DisplayName: "3. Lab", Kind: "worker", Adapter: "test_sleep"})
+	d2, _ := eng.UpsertTask(store.Task{WfID: wfFix.ID, DisplayName: "3d. Debug", Kind: "worker", Adapter: "test_sleep"})
+	_ = eng.LinkTasks(wfFix.ID, c2.ID, l2.ID, "on_pass", 0)
+	_ = eng.LinkTasks(wfFix.ID, l2.ID, d2.ID, "on_reject", 2)
+	_ = eng.LinkTasks(wfFix.ID, d2.ID, c2.ID, "on_fix", 2)
+
+	rc, _ := eng.DispatchTask(DispatchRequest{TaskID: c2.ID})
+	_ = eng.HandleReport(protocol.ReportPayload{Protocol: "flow.report/v1", RunID: rc.ID, AttemptToken: rc.AttemptToken, Status: "done", Verdict: "pass", Summary: "v1"})
+	tkL2, _ := eng.cfg.Store.GetTask(l2.ID)
+	rl1, _ := eng.cfg.Store.GetRun(tkL2.CurrentRunID)
+	// Lab fails -> triggers Debug (not Coder!)
+	_ = eng.HandleReport(protocol.ReportPayload{Protocol: "flow.report/v1", RunID: rl1.ID, AttemptToken: rl1.AttemptToken, Status: "done", Verdict: "reject", Summary: "kernel panic in wdo_rx"})
+
+	tkD2, _ := eng.cfg.Store.GetTask(d2.ID)
+	if tkD2.Status != "running" {
+		t.Fatalf("expected Debug running after Lab reject, got %s", tkD2.Status)
+	}
+	tkC2Mid, _ := eng.cfg.Store.GetTask(c2.ID)
+	if tkC2Mid.Status != "done" {
+		t.Fatalf("expected Coder still done while Debug investigates, got %s", tkC2Mid.Status)
+	}
+
+	// Debug produces root-cause fix plan -> on_fix auto-dispatches Coder!
+	rd1, _ := eng.cfg.Store.GetRun(tkD2.CurrentRunID)
+	_ = eng.HandleReport(protocol.ReportPayload{Protocol: "flow.report/v1", RunID: rd1.ID, AttemptToken: rd1.AttemptToken, Status: "done", Verdict: "pass", Summary: "Fix null deref in rj_wdo.c:120"})
+
+	tkC2Fix, _ := eng.cfg.Store.GetTask(c2.ID)
+	if tkC2Fix.Status != "running" || tkC2Fix.CurrentRunID == rc.ID {
+		t.Fatalf("expected Coder re-dispatched via on_fix, got status=%s", tkC2Fix.Status)
+	}
+	rc2, _ := eng.cfg.Store.GetRun(tkC2Fix.CurrentRunID)
+	_ = eng.HandleReport(protocol.ReportPayload{Protocol: "flow.report/v1", RunID: rc2.ID, AttemptToken: rc2.AttemptToken, Status: "done", Verdict: "pass", Summary: "v2 built"})
+
+	// Lab fails 2nd time (env fault) -> Debug actively brakes with status="blocked" -> Coder must NOT run!
+	tkL2b, _ := eng.cfg.Store.GetTask(l2.ID)
+	rl2, _ := eng.cfg.Store.GetRun(tkL2b.CurrentRunID)
+	_ = eng.HandleReport(protocol.ReportPayload{Protocol: "flow.report/v1", RunID: rl2.ID, AttemptToken: rl2.AttemptToken, Status: "done", Verdict: "reject", Summary: "TFTP timeout"})
+	tkD2b, _ := eng.cfg.Store.GetTask(d2.ID)
+	rd2, _ := eng.cfg.Store.GetRun(tkD2b.CurrentRunID)
+	_ = eng.HandleReport(protocol.ReportPayload{Protocol: "flow.report/v1", RunID: rd2.ID, AttemptToken: rd2.AttemptToken, Status: "blocked", Summary: "AP power disconnected; env fault"})
+
+	tkD2After, _ := eng.cfg.Store.GetTask(d2.ID)
+	tkC2After, _ := eng.cfg.Store.GetTask(c2.ID)
+	if tkD2After.Status != "blocked" {
+		t.Fatalf("expected Debug blocked, got %s", tkD2After.Status)
+	}
+	if tkC2After.CurrentRunID != rc2.ID || tkC2After.Status != "done" {
+		t.Fatalf("expected Coder NOT re-dispatched when Debug brakes with blocked, got status=%s", tkC2After.Status)
+	}
+}

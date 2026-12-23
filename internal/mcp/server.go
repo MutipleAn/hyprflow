@@ -431,7 +431,7 @@ func masterTools() []toolDef {
 			InputSchema: objSchema(map[string]any{
 				"from_task_id": map[string]any{"type": "string"},
 				"to_task_id":   map[string]any{"type": "string"},
-				"condition":    map[string]any{"type": "string", "enum": []string{"on_pass", "on_reject", "always"}},
+				"condition":    map[string]any{"type": "string", "enum": []string{"on_pass", "on_reject", "on_fix", "always"}},
 				"max_loops":    map[string]any{"type": "integer", "description": "Required (>0) for any cycle back-edge"},
 			}, []string{"from_task_id", "to_task_id"}),
 		},
@@ -441,7 +441,7 @@ func masterTools() []toolDef {
 			InputSchema: objSchema(map[string]any{
 				"from_task_id": map[string]any{"type": "string"},
 				"to_task_id":   map[string]any{"type": "string"},
-				"condition":    map[string]any{"type": "string", "enum": []string{"on_pass", "on_reject", "always"}},
+				"condition":    map[string]any{"type": "string", "enum": []string{"on_pass", "on_reject", "on_fix", "always"}},
 			}, []string{"from_task_id", "to_task_id"}),
 		},
 		{
